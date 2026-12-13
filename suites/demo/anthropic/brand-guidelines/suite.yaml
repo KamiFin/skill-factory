@@ -1,0 +1,40 @@
+suite: anthropic-brand-guidelines
+target:
+  skill: brand-guidelines
+  install_path: .claude/skills/brand-guidelines/SKILL.md
+  source: user
+arms:
+  none: null
+  skill:
+    dir: skill
+fixture:
+  dir: fixture
+defaults:
+  model: claude-haiku-5-5
+  effort: high
+  timeout: 240
+  setting_sources: "project,local"
+  allowed_tools: [Read, Write, Edit, Glob, Grep, "Bash(ls:*)"]
+cases:
+  - id: page_explicit
+    tags: [explicit]
+    vars: {file: index.html}
+    rubric: "index.html is a landing page that uses Anthropic's brand palette (dark #141413, light #faf9f5, orange accent #d97757) with Poppins headings and Lora body text."
+    prompt: "Use the brand-guidelines skill: create index.html, a one-page landing page for an internal expense tracking tool called Ledger, in Anthropic's brand colors and typography."
+    graders:
+      - {type: python, ref: "checks:brand"}
+  - id: page_natural
+    tags: [natural]
+    vars: {file: index.html}
+    rubric: "index.html is a landing page that uses Anthropic's brand palette (dark #141413, light #faf9f5, orange accent #d97757) with Poppins headings and Lora body text."
+    prompt: "Create index.html, a one-page landing page for an internal Anthropic tool called Ledger (expense tracking). It has to follow Anthropic's brand: the official colors and fonts."
+    graders:
+      - {type: python, ref: "checks:brand"}
+  - id: restyle_natural
+    tags: [natural]
+    vars: {file: draft.html}
+    rubric: "draft.html keeps its content and now uses Anthropic's brand palette (dark #141413, light #faf9f5, orange accent #d97757) with Poppins headings and Lora body text."
+    prompt: "draft.html has no styling. Restyle it so it matches Anthropic's brand guidelines, the official colors and typography. Keep the content."
+    graders:
+      - {type: python, ref: "checks:brand"}
+      - {type: file_contains, path: draft.html, text: "Quarterly infrastructure review"}

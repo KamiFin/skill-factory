@@ -1,0 +1,39 @@
+suite: anthropic-theme-factory
+target:
+  skill: theme-factory
+  install_path: .claude/skills/theme-factory/SKILL.md
+  source: user
+arms:
+  none: null
+  skill:
+    dir: skill
+fixture:
+  dir: fixture
+defaults:
+  model: claude-haiku-5-5
+  effort: high
+  timeout: 240
+  setting_sources: "project,local"
+  allowed_tools: [Read, Write, Edit, Glob, Grep, "Bash(ls:*)"]
+cases:
+  - id: ocean_explicit
+    tags: [explicit]
+    vars: {file: deck.html, theme: ocean-depths}
+    rubric: "deck.html keeps its slides and uses the Ocean Depths palette (#1a2332, #2d8b8b, #a8dadc, #f1faee) with DejaVu Sans."
+    prompt: "Use the theme-factory skill: apply the Ocean Depths theme to deck.html."
+    graders:
+      - {type: python, ref: "checks:theme"}
+  - id: galaxy_natural
+    tags: [natural]
+    vars: {file: deck.html, theme: midnight-galaxy}
+    rubric: "deck.html keeps its slides and uses the Midnight Galaxy palette (#2b1e3e, #4a4e8f, #a490c2, #e6e6fa) with FreeSans."
+    prompt: "Restyle deck.html with the Midnight Galaxy theme from our theme set."
+    graders:
+      - {type: python, ref: "checks:theme"}
+  - id: pick_natural
+    tags: [natural]
+    vars: {file: deck.html}
+    rubric: "deck.html keeps its slides and uses the palette and fonts of one of the ten preset themes."
+    prompt: "deck.html is for the quarterly finance review. Pick the best fitting of our preset themes and apply it to the deck."
+    graders:
+      - {type: python, ref: "checks:theme"}

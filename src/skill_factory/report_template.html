@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>skill-factory report</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
+  --good: #0aac23; --warn: #fbb315; --crit: #dc3c3d; --good-text: #006c10; --crit-text: #b42324;
+  --wash: #f1f1f1; --sq-pass: #008a17; --sq-fail: #c93032; --sq-ink: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+    --good-text: #53c556; --crit-text: #f08182; --wash: #232323;
+    --sq-pass: #0aac23; --sq-fail: #eb6263; --sq-ink: #0b0b0b;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 24px 20px 80px; }
+h1 { font-size: 22px; margin: 0 0 2px; }
+h2 { font-size: 16px; margin: 32px 0 4px; }
+h3 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+p.sub { color: var(--ink2); margin: 0 0 12px; max-width: 80ch; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+.grid { display: grid; gap: 12px; }
+.grid > * { min-width: 0; }
+.scroll { max-width: 100%; }
+.tiles { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.panels { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.tile .v { font-size: 24px; font-weight: 600; }
+.tile .k { color: var(--ink2); font-size: 12px; }
+.tile .n { color: var(--ink2); font-size: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--ink2); margin: 0 0 10px; font-size: 13px; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: baseline; }
+.bar-row { display: grid; grid-template-columns: 72px 1fr 64px; align-items: center; gap: 8px; margin: 5px 0; }
+.bar-row .lab { color: var(--ink2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-row .track { height: 12px; border-left: 1px solid var(--axis); }
+.bar-row .fill { height: 12px; border-radius: 0 4px 4px 0; min-width: 1px; }
+.bar-row .val { font-variant-numeric: tabular-nums; font-size: 12px; text-align: right; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--grid); vertical-align: middle; }
+th { color: var(--ink2); font-weight: 500; font-size: 12px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+.sq { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-right: 2px;
+  border-radius: 4px; border: 0; color: var(--sq-ink); font-size: 12px; font-weight: 700; cursor: pointer; padding: 0; }
+.sq.pass { background: var(--sq-pass); } .sq.fail { background: var(--sq-fail); }
+@media (pointer: coarse) { .sq { width: 36px; height: 36px; margin: 0 4px 4px 0; font-size: 15px; } }
+.sq.error { background: var(--ink2); color: var(--surface); } .sq.skipped { background: var(--wash); color: var(--ink2); cursor: default; }
+.sq:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); }
+.badge.pass { color: var(--good-text); } .badge.fail, .badge.error { color: var(--crit-text); }
+.flow { display: flex; flex-wrap: wrap; gap: 6px 0; align-items: stretch; }
+.step { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 120px; max-width: 260px; }
+.step .t { font-weight: 600; font-size: 13px; } .step .d { color: var(--ink2); font-size: 12px; }
+.arrow { align-self: center; color: var(--ink2); padding: 0 6px; }
+.chip { display: inline-block; border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; font-size: 12px; background: var(--surface); }
+.chip.bad { border-color: var(--crit); color: var(--crit-text); }
+.chip.skill { border-color: var(--s7); }
+.chips { display: flex; flex-wrap: wrap; gap: 4px 0; align-items: center; }
+.chips .arrow { padding: 0 3px; font-size: 11px; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0 12px; }
+select, input[type=text], button { font: inherit; color: inherit; }
+select, input[type=text] { background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 4px 8px; }
+button.btn { background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+button.btn:hover { background: var(--wash); }
+button.btn[aria-pressed=true] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); font-weight: 600; }
+details.run { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; margin: 6px 0; }
+details.run > summary { cursor: pointer; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; list-style: none; }
+details.run > summary::-webkit-details-marker { display: none; }
+details.run .body { padding: 4px 14px 14px; border-top: 1px solid var(--grid); }
+.meta { color: var(--ink2); font-size: 12px; }
+pre { background: var(--wash); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; word-break: break-word; margin: 4px 0; font-size: 12px; max-height: 320px; overflow: auto; }
+.tr-step { margin: 6px 0; } .tr-step .who { font-size: 11px; color: var(--ink2); text-transform: uppercase; letter-spacing: .04em; }
+.label-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; padding: 8px 10px; background: var(--wash); border-radius: 6px; }
+.label-row input { flex: 1; min-width: 200px; }
+svg text { fill: var(--ink2); font-size: 11px; }
+#tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--surface); padding: 5px 8px; border-radius: 6px; font-size: 12px;
+  max-width: 360px; white-space: pre-wrap; z-index: 10; display: none; }
+body.blind .reveal { display: none !important; }
+.notice { border-left: 3px solid var(--warn); padding: 6px 10px; background: var(--wash); border-radius: 0 6px 6px 0; margin: 8px 0; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<div id="tip" role="tooltip"></div>
+<script type="application/json" id="data">/*__SKILL_FACTORY_DATA__*/</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const R = D.results, STEPS = D.steps || {}, JUDGE = D.judge || {}, JV = JUDGE.verdicts || {};
+const judgeOf = k => JV[k] && !JV[k].error ? JV[k] : null;
+const RUNS = R.runs, ARMS = R.arms, M = R.metrics;
+const LKEY = "skillfactory-labels-" + R.run_id;
+const keyOf = r => r.arm + "/" + r.case + "/" + r.rep;
+const armColor = a => "var(--s" + ((ARMS.indexOf(a) % 8) + 1) + ")";
+const state = { arm: "", kase: "", show: "", blind: false };
+
+function loadLabels() {
+  const out = Object.assign({}, D.labels || {});
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem(LKEY) || "{}"); } catch (e) { local = {}; }
+  for (const k of Object.keys(local)) {
+    if (!out[k] || (out[k].at || "") <= (local[k].at || "")) out[k] = local[k];
+  }
+  return out;
+}
+let labels = loadLabels();
+const SAVE = D.save_path || null;
+let saveState = SAVE ? "saved" : "";
+function saveLabels() {
+  try { localStorage.setItem(LKEY, JSON.stringify(labels)); } catch (e) {}
+  if (!SAVE) return;
+  saveState = "saving";
+  fetch(SAVE + "labels", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ schema_version: 1, run_id: R.run_id, labels: labels }) })
+    .then(r => r.ok ? r.json() : r.text().then(t => { throw new Error(t); }))
+    .then(() => { saveState = "saved"; }, e => { saveState = "not saved: " + e.message; })
+    .then(() => { if (typeof renderLabelPanel === "function") renderLabelPanel(); });
+}
+if (SAVE) setInterval(() => { fetch(SAVE + "ping", { method: "POST" }).catch(() => {}); }, 30000);
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "style") Object.assign(el.style, v);
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return el;
+}
+function s(tag, attrs) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) if (v != null) el.setAttribute(k, v);
+  return el;
+}
+const tipEl = document.getElementById("tip");
+function tip(el, text) {
+  const show = e => {
+    tipEl.textContent = typeof text === "function" ? text() : text;
+    tipEl.style.display = "block";
+    const r = el.getBoundingClientRect();
+    const x = e && e.clientX > 0 ? e.clientX : r.left + r.width / 2;
+    const y = e && e.clientY > 0 ? e.clientY : r.bottom;
+    tipEl.style.left = Math.max(4, Math.min(x + 12, window.innerWidth - tipEl.offsetWidth - 8)) + "px";
+    tipEl.style.top = Math.max(4, Math.min(y + 14, window.innerHeight - tipEl.offsetHeight - 8)) + "px";
+  };
+  const hide = () => { tipEl.style.display = "none"; };
+  el.addEventListener("mouseenter", show); el.addEventListener("mousemove", show);
+  el.addEventListener("mouseleave", hide); el.addEventListener("focus", show); el.addEventListener("blur", hide);
+  return el;
+}
+const pct = x => x == null ? "n/a" : Math.round(x * 100) + "%";
+const usd = x => x == null ? "n/a" : "$" + (x < 0.1 ? x.toFixed(4) : x.toFixed(2));
+const sec = x => x == null ? "n/a" : x < 1 ? Math.round(x * 1000) + " ms" : (x < 10 ? x.toFixed(1) : Math.round(x)) + " s";
+const mean = xs => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+const done = RUNS.filter(r => r.status !== "skipped");
+const outcome = r => r.status === "skipped" ? "skipped" : r.status === "error" ? "error" : r.passed ? "pass" : "fail";
+const ICON = { pass: "✓", fail: "✗", error: "!", skipped: "·" };
+const WORD = { pass: "pass", fail: "fail", error: "error", skipped: "not run" };
+const short = name => String(name).split(":").pop();
+
+function legend() {
+  return h("div", { class: "legend" }, ARMS.map(a => h("span", {}, h("span", { class: "dot", style: { background: armColor(a) } }), a)));
+}
+function barPanel(title, rows, fmt, max, note) {
+  const top = max != null ? max : Math.max(0, ...rows.map(r => r.value || 0)) || 1;
+  return h("div", { class: "card" }, h("h3", {}, title),
+    rows.map(r => {
+      const row = h("div", { class: "bar-row", tabindex: "0" },
+        h("span", { class: "lab" }, r.label),
+        h("div", { class: "track" }, r.value == null ? null :
+          h("div", { class: "fill", style: { width: Math.max(0, Math.min(100, (r.value / top) * 100)) + "%", background: r.color } })),
+        h("span", { class: "val" }, fmt(r.value)));
+      return tip(row, title + "\n" + r.label + ": " + fmt(r.value) + (r.detail ? "\n" + r.detail : ""));
+    }),
+    note ? h("div", { class: "meta" }, note) : null);
+}
+
+function header() {
+  const pf = R.preflight, env = R.environment || {}, set = R.settings || {};
+  const skipped = RUNS.length - done.length;
+  const tile = (k, v, n) => h("div", { class: "card tile" }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), n ? h("div", { class: "n" }, n) : null);
+  return [
+    h("h1", {}, "skill-factory: " + R.suite),
+    h("p", { class: "sub" }, "Run " + R.run_id + (R.skill ? ", skill under test “" + R.skill + "”, " : ", arms compared without a skill target, ") + String(R.started_at).slice(0, 16).replace("T", " ") + " UTC"),
+    R.partial ? h("div", { class: "notice" }, "Partial run: the cost cap stopped scheduling, " + skipped + " runs were not executed.") : null,
+    h("div", { class: "grid tiles" },
+      tile("Runs", done.length + (skipped ? " of " + RUNS.length : ""), R.cases.length + " cases, " + ARMS.length + " arms, k=" + R.runs_per_case),
+      tile("Spent", usd(R.spent_usd), R.max_usd ? "cap " + usd(R.max_usd) : "no cap"),
+      tile("Agent", String(set.model || "n/a").replace("claude-", ""), (R.agent.agent || R.agent.adapter || "") + " " + (R.agent.agent_version || "") + ", effort " + (set.effort || "n/a")),
+      tile("Environment", env.mode || "bare", R.agent.sandbox ? "sandboxed" : "no sandbox"),
+      tile("Preflight", pf ? pf.status : "none", pf ? (pf.denied_total || 0) + " requests denied" : "no preflight for this adapter"),
+      tile("Run errors", String(done.filter(r => r.status === "error").length), done.reduce((a, r) => a + (r.denied_total || 0), 0) + " requests denied in runs"))
+  ];
+}
+
+function factoryFlow() {
+  const ph = k => sec(mean(done.map(r => (r.phases || {})[k]).filter(x => x != null)));
+  const graders = done.reduce((a, r) => a + (r.graders || []).length, 0);
+  const pf = R.preflight, can = pf && pf.canary, src = R.arm_sources || {}, set = R.settings || {};
+  const steps = [
+    ["Suite", R.cases.length + " cases, " + ARMS.length + " arms, k=" + R.runs_per_case],
+    ["Preflight", pf ? "status " + pf.status + (can ? ", canary " + (can.ok ? "ok" : "failed") : "") + ", " + usd(pf.cost_usd) : "not run"],
+    ["Fixture", "mean " + ph("fixture_build_s") + " per run"],
+    ["Skill install", ARMS.map(a => a + ": " + ((src[a] && (src[a].ref || String(src[a].sha || "").slice(0, 7))) || "no skill")).join(", ")],
+    ["Agent run", (set.model || "") + ", mean " + ph("run_s") + ", " + usd(mean(done.map(r => r.cost_usd).filter(x => x != null)))],
+    ["Graders", graders + " checks, mean " + ph("grade_s")],
+    ["Metrics", "pass rate, pass@k, pass^k, trigger rate"],
+    ["Report", "this page, results.json, skill_quality.json"],
+  ];
+  const kids = [];
+  steps.forEach((st, i) => {
+    if (i) kids.push(h("span", { class: "arrow", "aria-hidden": "true" }, "→"));
+    kids.push(h("div", { class: "step" }, h("div", { class: "t" }, st[0]), h("div", { class: "d" }, st[1])));
+  });
+  return [h("h2", {}, "How this run was produced"),
+    h("p", { class: "sub" }, "Each run goes through the same steps. Times are means over the executed runs."),
+    h("div", { class: "flow" }, kids)];
+}
+
+function armCharts() {
+  const rows = k => ARMS.map(a => ({ label: a, value: (M.arms[a] || {})[k], color: armColor(a),
+    detail: M.arms[a] ? M.arms[a].passed + " of " + M.arms[a].runs + " runs passed" : "" }));
+  const phase = k => ARMS.map(a => ({ label: a, color: armColor(a),
+    value: mean(done.filter(r => r.arm === a).map(r => (r.phases || {})[k]).filter(x => x != null)) }));
+  const comp = (M.comparison || []).map(c => h("div", {}, c.arm + " vs " + c.baseline + ": " + pct(c.pass_rate) + " against " + pct(c.baseline_pass_rate) +
+    ", " + (c.delta >= 0 ? "+" : "") + Math.round(c.delta * 100) + " points, win rate " + pct(c.win_rate)));
+  return h("section", { class: "reveal" },
+    h("h2", {}, "Results per arm"),
+    h("p", { class: "sub" }, "pass@k: at least one of the k runs of a case passed. pass^k: all k passed. Trigger rate: share of runs where the skill under test was invoked."),
+    legend(),
+    h("div", { class: "grid panels" },
+      barPanel("Pass rate", rows("pass_rate"), pct, 1),
+      barPanel("pass@k", rows("pass_at_k"), pct, 1),
+      barPanel("pass^k", rows("pass_hat_k"), pct, 1),
+      barPanel("Trigger rate", rows("trigger_rate"), pct, 1)),
+    comp.length ? h("div", { class: "card", style: { marginTop: "12px" } }, h("h3", {}, "Skill arms against the no-skill baseline"), comp) : null,
+    h("h2", {}, "Cost and time per step"),
+    h("p", { class: "sub" }, "Means per run. Cost is the total the agent reported for the run."),
+    h("div", { class: "grid panels" },
+      barPanel("Cost per run", rows("mean_cost_usd"), usd),
+      barPanel("Agent run time", phase("run_s"), sec),
+      barPanel("Fixture build time", phase("fixture_build_s"), sec),
+      barPanel("Grading time", phase("grade_s"), sec)));
+}
+
+function caseMatrix() {
+  const tb = h("tbody");
+  for (const c of R.cases) {
+    const tr = h("tr", {}, h("td", {}, c, (M.invalid_cases || []).includes(c) ? h("span", { class: "badge fail", style: { marginLeft: "8px" } }, "invalid: passes untouched") : null));
+    for (const a of ARMS) {
+      const rs = RUNS.filter(r => r.arm === a && r.case === c).sort((x, y) => x.rep - y.rep);
+      const ok = rs.filter(r => outcome(r) === "pass").length;
+      tr.append(h("td", {}, rs.map(r => {
+        const o = outcome(r);
+        const b = h("button", { class: "sq " + o, type: "button", "aria-label": a + " " + c + " run " + r.rep + ": " + WORD[o],
+          onclick: () => o !== "skipped" && openRun(keyOf(r)) }, ICON[o]);
+        return tip(b, a + " / " + c + " #" + r.rep + ": " + WORD[o] + (o === "skipped" ? "" : "\n" + usd(r.cost_usd) + ", " + sec(r.duration_s)) +
+          (r.graders || []).filter(g => !g.passed).map(g => "\n✗ " + short(g.name)).join(""));
+      }), h("span", { class: "meta", style: { marginLeft: "6px" } }, ok + "/" + rs.length)));
+    }
+    tb.append(tr);
+  }
+  return h("section", { class: "reveal" }, h("h2", {}, "Every run, by case and arm"),
+    h("p", { class: "sub" }, "One square per run: ✓ pass, ✗ fail, ! error. Click a square to open that run."),
+    h("div", { class: "card scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Case"),
+      ARMS.map(a => h("th", {}, h("span", { class: "dot", style: { background: armColor(a) } }), a)))), tb)));
+}
+
+function usageTable(title, sub, pick) {
+  const names = new Map();
+  for (const r of done) for (const it of pick(r)) {
+    const e = names.get(it.name) || {}; e[r.arm] = e[r.arm] || { n: 0, bad: 0 };
+    e[r.arm].n++; if (it.ok === false) e[r.arm].bad++; names.set(it.name, e);
+  }
+  if (!names.size) return h("div", { class: "card" }, h("h3", {}, title), h("div", { class: "meta" }, "None in this run."));
+  const per = a => done.filter(r => r.arm === a).length || 1;
+  const tot = e => ARMS.reduce((t, a) => t + ((e[a] || {}).n || 0), 0);
+  let top = 0;
+  for (const e of names.values()) for (const a of ARMS) if (e[a]) top = Math.max(top, e[a].n / per(a));
+  const sorted = [...names.entries()].sort((x, y) => tot(y[1]) - tot(x[1]));
+  return h("div", { class: "card scroll" }, h("h3", {}, title), h("div", { class: "meta", style: { marginBottom: "6px" } }, sub),
+    h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), ARMS.map(a => h("th", {}, a)))),
+      h("tbody", {}, sorted.map(([n, e]) => h("tr", {}, h("td", {}, n), ARMS.map(a => {
+        const v = e[a] ? e[a].n / per(a) : 0;
+        return h("td", {}, h("div", { class: "bar-row", style: { gridTemplateColumns: "1fr 96px", margin: "0" } },
+          h("div", { class: "track" }, h("div", { class: "fill", style: { width: (v / top) * 100 + "%", background: armColor(a) } })),
+          h("span", { class: "val" }, v.toFixed(2) + (e[a] && e[a].bad ? " (" + e[a].bad + " failed)" : ""))));
+      }))))));
+}
+function usage() {
+  return h("section", { class: "reveal" }, h("h2", {}, "Skills and tools used"),
+    h("div", { class: "grid", style: { gridTemplateColumns: "repeat(auto-fit, minmax(min(380px, 100%), 1fr))" } },
+      usageTable("Skills invoked", "Mean invocations per run, by arm.", r => (r.skills_invoked || []).map(n => ({ name: n }))),
+      usageTable("Tool calls", "Mean calls per run, by arm. Failed calls in brackets.", r => (r.tool_calls || []).map(t => ({ name: t.name, ok: t.ok })))));
+}
+
+function failures() {
+  const f = new Map();
+  for (const r of done) {
+    if (r.error) { const k = r.arm + "\u0001" + r.case + "\u0001run error: " + String(r.error).slice(0, 120); f.set(k, (f.get(k) || 0) + 1); }
+    for (const g of r.graders || []) if (!g.passed) { const k = r.arm + "\u0001" + r.case + "\u0001" + short(g.name); f.set(k, (f.get(k) || 0) + 1); }
+  }
+  const rows = [...f.entries()].sort((a, b) => b[1] - a[1]);
+  return h("section", { class: "reveal" }, h("h2", {}, "Failed checks"),
+    rows.length ? h("div", { class: "card scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Arm"), h("th", {}, "Case"), h("th", {}, "Check"), h("th", { class: "num" }, "Runs"))),
+      h("tbody", {}, rows.map(([k, n]) => { const [a, c, g] = k.split("\u0001");
+        return h("tr", {}, h("td", {}, h("span", { class: "dot", style: { background: armColor(a) } }), a), h("td", {}, c), h("td", {}, g), h("td", { class: "num" }, n)); }))))
+      : h("div", { class: "card meta" }, "No failed checks."));
+}
+
+function timeline(r) {
+  const W = 1000, H = 92, total = Math.max((r.phases || {}).total_s || 0, r.duration_s || 0, 0.001), x = t => 8 + (Math.min(t, total) / total) * (W - 16);
+  const svg = s("svg", { viewBox: "0 0 " + W + " " + H, width: "100%", role: "img", "aria-label": "Timeline of the run" });
+  const add = (el, text) => { svg.append(text ? tip(el, text) : el); return el; };
+  let t0 = 0;
+  for (const [k, name] of [["fixture_build_s", "fixture"], ["skill_install_s", "skill install"], ["run_s", "agent run"], ["grade_s", "grading"]]) {
+    const d = (r.phases || {})[k]; if (d == null) continue;
+    const w = Math.max(x(t0 + d) - x(t0) - 2, 1);
+    add(s("rect", { x: x(t0), y: 6, width: w, height: 10, rx: 2, fill: "var(--axis)", tabindex: 0 }), name + ": " + sec(d));
+    if (w > 110) { const tx = s("text", { x: x(t0) + 4, y: 28 }); tx.textContent = name + " " + sec(d); svg.append(tx); }
+    t0 += d;
+  }
+  const maxCost = Math.max(0.000001, ...(r.turns || []).map(t => t.cost_usd_est || 0));
+  svg.append(s("line", { x1: 8, x2: W - 8, y1: 62, y2: 62, stroke: "var(--grid)" }));
+  for (const t of r.turns || []) {
+    if (t.t == null) continue;
+    const hh = 4 + ((t.cost_usd_est || 0) / maxCost) * 24;
+    add(s("rect", { x: x(t.t) - 3, y: 62 - hh, width: 6, height: hh, rx: 2, fill: state.blind ? "var(--ink2)" : armColor(r.arm), tabindex: 0 }),
+      "model turn " + t.index + " at " + sec(t.t) + "\nabout " + usd(t.cost_usd_est) + " (estimate)\nout " + t.output_tokens + ", cache read " + t.cache_read_tokens + ", cache write " + t.cache_write_tokens);
+  }
+  for (const c of r.tool_calls || []) {
+    if (c.t == null) continue;
+    const cx = x(c.t), bad = c.ok === false;
+    const el = bad ? s("path", { d: "M" + (cx - 5) + " 71 l10 10 m0 -10 l-10 10", stroke: "var(--crit)", "stroke-width": 2.5, fill: "none", tabindex: 0 })
+      : s("circle", { cx: cx, cy: 76, r: 5, fill: "var(--ink2)", stroke: "var(--surface)", "stroke-width": 2, tabindex: 0 });
+    add(el, c.name + (bad ? " (failed)" : "") + " at " + sec(c.t) + "\n" + scrub(r, c.input_summary || ""));
+  }
+  for (const k of r.skills || []) {
+    if (k.t == null) continue;
+    const cx = x(k.t);
+    add(s("path", { d: "M" + cx + " 68 l7 8 l-7 8 l-7 -8 z", fill: "var(--s7)", stroke: "var(--surface)", "stroke-width": 2, tabindex: 0 }), "skill " + k.skill + " at " + sec(k.t));
+  }
+  const a = s("text", { x: 8, y: 91 }); a.textContent = "0 s"; svg.append(a);
+  const b = s("text", { x: W - 8, y: 91, "text-anchor": "end" }); b.textContent = sec(total); svg.append(b);
+  return h("div", {}, svg, h("div", { class: "meta" }, "Top bar: phases. Bars: model turns, taller means more estimated cost. Dots: tool calls, ✗ failed, diamond: skill invoked."));
+}
+
+const scrub = (r, text) => state.blind ? String(text).split(r.arm + "-" + r.case + "-" + r.rep).join("run") : text;
+function flowChips(r) {
+  const kids = [], evs = [];
+  for (const e of r.events || []) {
+    const last = evs[evs.length - 1];
+    if (e.type === "policy_denied" && last && last.type === "policy_denied") { last.n++; last.list.push(e.method + " " + String(e.path).split("?")[0]); }
+    else evs.push(e.type === "policy_denied" ? Object.assign({}, e, { n: 1, list: [e.method + " " + String(e.path).split("?")[0]] }) : e);
+  }
+  for (const e of evs) {
+    let text = null, cls = "chip";
+    if (e.type === "fixture_built") text = "fixture built";
+    else if (e.type === "skill_installed") { if (state.blind) continue; text = e.installed ? "skill installed " + String(e.sha || "").slice(0, 7) : "no skill"; }
+    else if (e.type === "run_started") text = "run started";
+    else if (e.type === "tool_call") { text = e.name + (e.ok === false ? " ✗" : ""); if (e.ok === false) cls += " bad"; }
+    else if (e.type === "skill_invoked") { text = "skill: " + e.skill; cls += " skill"; }
+    else if (e.type === "policy_denied") { text = e.n + (e.n === 1 ? " request denied" : " requests denied"); cls += " bad"; }
+    else if (e.type === "run_finished") text = "finished, exit " + e.exit_code;
+    else if (e.type === "graded") { if (state.blind) continue; text = "graded " + (e.graders - e.failed) + "/" + e.graders; if (e.failed) cls += " bad"; }
+    else if (e.type === "run_failed") { text = "run failed"; cls += " bad"; }
+    else text = e.type;
+    if (kids.length) kids.push(h("span", { class: "arrow", "aria-hidden": "true" }, "→"));
+    kids.push(tip(h("span", { class: cls, tabindex: "0" }, text), e.type + (e.t != null ? " at " + sec(e.t) : "") + (e.list ? "\n" + e.list.join("\n") : "")));
+  }
+  return h("div", { class: "chips" }, kids);
+}
+
+function labelRow(r, summaryBadge) {
+  const k = keyOf(r), cur = () => labels[k] || {}, names = ["pass", "fail", "unsure"];
+  const note = h("input", { type: "text", placeholder: "Note (optional)", value: cur().note || "", maxlength: "2000", "aria-label": "Label note" });
+  const btns = names.map(v => h("button", { class: "btn", type: "button", "aria-pressed": String(cur().verdict === v),
+    onclick: () => set(cur().verdict === v ? null : v) }, v === "pass" ? "✓ Pass" : v === "fail" ? "✗ Fail" : "? Unsure"));
+  const waste = h("button", { class: "btn", type: "button", "aria-pressed": String(!!cur().wasteful), disabled: !labels[k],
+    title: "More steps than the task needed, whatever the outcome. Needs a verdict first.",
+    onclick: () => {
+      if (!labels[k]) return;
+      if (labels[k].wasteful) delete labels[k].wasteful; else labels[k].wasteful = true;
+      labels[k].at = new Date().toISOString(); saveLabels(); waste.setAttribute("aria-pressed", String(!!labels[k].wasteful));
+    } }, "Wasteful");
+  function set(v) {
+    const wasteful = !!cur().wasteful;
+    if (v === null) delete labels[k]; else labels[k] = Object.assign({ verdict: v, note: note.value, at: new Date().toISOString() }, wasteful ? { wasteful: true } : {});
+    saveLabels(); btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i] === v)));
+    waste.disabled = !labels[k]; waste.setAttribute("aria-pressed", String(!!cur().wasteful));
+    summaryBadge.textContent = v ? "your label: " + v : ""; renderLabelPanel();
+  }
+  note.addEventListener("change", () => { if (labels[k]) { labels[k].note = note.value; labels[k].at = new Date().toISOString(); saveLabels(); } });
+  return h("div", { class: "label-row" }, h("strong", {}, "Your verdict"), btns, waste, note);
+}
+
+function runBody(r, badge) {
+  const k = keyOf(r), steps = STEPS[k] || [];
+  const who = { text: "agent", tool_use: "tool call", tool_result: "tool result", result: "final answer" };
+  return h("div", { class: "body" },
+    h("h3", { style: { marginTop: "10px" } }, "Prompt"), h("pre", {}, r.prompt),
+    labelRow(r, badge),
+    h("h3", {}, "Timeline"), timeline(r),
+    h("h3", { style: { marginTop: "12px" } }, "Flow"), flowChips(r),
+    h("div", { class: "reveal" }, h("h3", { style: { marginTop: "12px" } }, "Checks"),
+      (r.graders || []).length ? h("table", {}, h("tbody", {}, r.graders.map(g => h("tr", {},
+        h("td", { style: { width: "80px" } }, h("span", { class: "badge " + (g.passed ? "pass" : "fail") }, g.passed ? "✓ pass" : "✗ fail")),
+        h("td", {}, short(g.name)), h("td", { class: "meta" }, g.reason))))) : h("div", { class: "meta" }, r.error || "No checks ran."),
+      h("div", { class: "meta", style: { marginTop: "8px" } }, "Model " + (r.agent.model || "n/a") + ", effort " + (r.agent.effort || "n/a") + ", settings " + (r.agent.setting_sources || "n/a") +
+        ", skill sha " + (r.skill_sha ? r.skill_sha.slice(0, 10) : "none") + ", " + (r.denied_total || 0) + " requests denied, transcript " + r.transcript)),
+    judgeOf(k) ? h("div", { class: "reveal" }, h("h3", { style: { marginTop: "12px" } }, "Judge"),
+      h("table", {}, h("tbody", {},
+        h("tr", {}, h("td", { style: { width: "80px" } }, h("span", { class: "badge " + judgeOf(k).outcome }, (judgeOf(k).outcome === "pass" ? "✓ " : "✗ ") + judgeOf(k).outcome)),
+          h("td", {}, "outcome"), h("td", { class: "meta" }, judgeOf(k).outcome_reason)),
+        h("tr", {}, h("td", {}, judgeOf(k).wasteful ? "wasteful" : "fine"), h("td", {}, "efficiency"), h("td", { class: "meta" }, judgeOf(k).efficiency_reason)))),
+      h("div", { class: "meta", style: { marginTop: "6px" } }, "Blind judge " + (JUDGE.model || "n/a") + ", effort " + (JUDGE.effort || "n/a") + ". It did not see the arm or the checks.")) : null,
+    h("h3", { style: { marginTop: "12px" } }, "What the agent did"),
+    steps.length ? steps.map(st => h("div", { class: "tr-step" }, h("div", { class: "who" }, (who[st.kind] || st.kind) + (st.name ? ": " + st.name : "") + (st.error ? " (error)" : "")), h("pre", {}, scrub(r, st.text))))
+      : h("div", { class: "meta" }, "No transcript was found for this run."));
+}
+
+function hash(str) { let x = 2166136261; for (let i = 0; i < str.length; i++) { x ^= str.charCodeAt(i); x = Math.imul(x, 16777619); } return x >>> 0; }
+function visibleRuns() {
+  let rs = done.filter(r => (!state.arm || state.blind || r.arm === state.arm) && (!state.kase || r.case === state.kase));
+  const lab = r => labels[keyOf(r)];
+  if (state.show === "unlabelled") rs = rs.filter(r => !lab(r));
+  else if (state.show === "labelled") rs = rs.filter(r => lab(r));
+  else if (!state.blind && state.show === "disagree") rs = rs.filter(r => lab(r) && lab(r).verdict !== "unsure" && (lab(r).verdict === "pass") !== r.passed);
+  else if (!state.blind && state.show) rs = rs.filter(r => outcome(r) === state.show);
+  if (state.blind) rs = rs.slice().sort((a, b) => hash(R.run_id + keyOf(a)) - hash(R.run_id + keyOf(b)));
+  return rs;
+}
+const listEl = h("div", { id: "runs" });
+function renderRuns() {
+  const rs = visibleRuns();
+  listEl.replaceChildren(h("div", { class: "meta" }, rs.length + " runs shown"), ...rs.map((r, i) => {
+    const k = keyOf(r), o = outcome(r), lab = labels[k];
+    const badge = h("span", { class: "meta" }, lab ? "your label: " + lab.verdict : "");
+    const det = h("details", { class: "run", "data-key": k },
+      h("summary", {}, state.blind ? h("strong", {}, "Run " + (i + 1)) : [h("span", {}, h("span", { class: "dot", style: { background: armColor(r.arm) } }), h("strong", {}, r.arm)), h("span", { class: "badge " + o }, ICON[o] + " " + WORD[o])],
+        h("span", {}, r.case + (state.blind ? "" : " #" + r.rep)),
+        h("span", { class: "meta" }, usd(r.cost_usd) + ", " + sec(r.duration_s) + ", " + (r.tool_calls || []).length + " tool calls" + (state.blind ? "" : r.triggered ? ", skill triggered" : "")),
+        !state.blind && judgeOf(k) ? h("span", { class: "meta" }, "judge: " + judgeOf(k).outcome + (judgeOf(k).wasteful ? ", wasteful" : "")) : null,
+        badge));
+    det.addEventListener("toggle", () => { if (det.open && det.children.length === 1) det.append(runBody(r, badge)); });
+    return det;
+  }));
+}
+function openRun(k) {
+  state.arm = ""; state.kase = ""; state.show = ""; syncFilters(); renderRuns();
+  const el = [...listEl.querySelectorAll("details.run")].find(d => d.dataset.key === k);
+  if (el) { el.open = true; el.scrollIntoView({ behavior: "smooth", block: "start" }); }
+}
+
+function judgeLine(done, judged) {
+  const jd = done.filter(r => judgeOf(keyOf(r)));
+  if (state.blind || !jd.length) return null;
+  const both = judged.filter(r => judgeOf(keyOf(r)));
+  const withYou = both.filter(r => labels[keyOf(r)].verdict === judgeOf(keyOf(r)).outcome).length;
+  const withCode = jd.filter(r => (judgeOf(keyOf(r)).outcome === "pass") === r.passed).length;
+  return h("div", {}, "The blind judge (" + (JUDGE.model || "n/a") + ") " +
+    (both.length ? "agrees with you on " + withYou + " of " + both.length + " (" + pct(withYou / both.length) + "), and " : "") +
+    "agrees with the code checks on " + withCode + " of " + jd.length + ". It flags " + jd.filter(r => judgeOf(keyOf(r)).wasteful).length + " runs as wasteful.");
+}
+const labelPanel = h("div", { class: "card" });
+function renderLabelPanel() {
+  const n = done.filter(r => labels[keyOf(r)]).length, judged = done.filter(r => labels[keyOf(r)] && labels[keyOf(r)].verdict !== "unsure");
+  const agree = judged.filter(r => (labels[keyOf(r)].verdict === "pass") === r.passed).length;
+  labelPanel.replaceChildren(h("h3", {}, "Your labels"),
+    h("div", {}, n + " of " + done.length + " runs labelled." + (judged.length && !state.blind ? " The code checks agree with you on " + agree + " of " + judged.length + " (" + pct(agree / judged.length) + ")." : "")),
+    judgeLine(done, judged),
+    h("div", { class: "meta", style: { margin: "6px 0" } }, SAVE
+      ? "Each click is saved to labels.json in the run folder (" + saveState + "). Close this tab when you are done; the label command stops by itself."
+      : "Labels are kept in this browser. Export them, then run: skillfactory labels <run-dir> <exported file>, or label with: skillfactory label <run-dir>, which saves every click."),
+    h("div", { class: "filters" },
+      h("button", { class: "btn", type: "button", onclick: exportLabels }, "Export labels"),
+      h("label", {}, h("input", { type: "checkbox", checked: state.blind, onchange: e => { state.blind = e.target.checked; document.body.classList.toggle("blind", state.blind); syncFilters(); renderRuns(); renderLabelPanel(); } }),
+        " Blind labelling (hide arms, checks and summaries, shuffle the runs)")));
+}
+function exportLabels() {
+  const blob = new Blob([JSON.stringify({ schema_version: 1, run_id: R.run_id, labels: labels }, null, 1)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = h("a", { href: url, download: "labels-" + R.run_id + ".json" });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const fArm = h("select", { "aria-label": "Arm", onchange: e => { state.arm = e.target.value; renderRuns(); } }, h("option", { value: "" }, "All arms"), ARMS.map(a => h("option", { value: a }, a)));
+const fCase = h("select", { "aria-label": "Case", onchange: e => { state.kase = e.target.value; renderRuns(); } }, h("option", { value: "" }, "All cases"), R.cases.map(c => h("option", { value: c }, c)));
+const fShow = h("select", { "aria-label": "Show", onchange: e => { state.show = e.target.value; renderRuns(); } });
+function syncFilters() {
+  const opts = state.blind ? [["", "All runs"], ["unlabelled", "Not labelled yet"], ["labelled", "Labelled"]]
+    : [["", "All results"], ["pass", "Passed"], ["fail", "Failed"], ["error", "Errors"], ["unlabelled", "Not labelled yet"], ["labelled", "Labelled"], ["disagree", "My label disagrees with the checks"]];
+  if (!opts.some(o => o[0] === state.show)) state.show = "";
+  fShow.replaceChildren(...opts.map(o => h("option", { value: o[0] }, o[1])));
+  fShow.value = state.show; fArm.value = state.arm; fCase.value = state.kase; fArm.hidden = state.blind;
+}
+
+document.title = "skill-factory: " + R.suite + " " + R.run_id;
+document.getElementById("app").append(
+  ...header().filter(Boolean), h("section", { class: "reveal" }, factoryFlow()), armCharts(), caseMatrix(), usage(), failures(),
+  h("h2", {}, "Runs"), h("p", { class: "sub" }, "Open a run to see its prompt, timeline, flow, checks and what the agent did, and to give your own verdict."),
+  labelPanel, h("div", { class: "filters" }, fArm, fCase, fShow), listEl);
+syncFilters(); renderLabelPanel(); renderRuns();
+</script>
+</body>
+</html>

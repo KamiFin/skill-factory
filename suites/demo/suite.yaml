@@ -1,0 +1,33 @@
+suite: demo
+target:
+  skill: notes
+  install_path: .claude/skills/notes/SKILL.md
+  source: user
+arms:
+  none: null
+  v1:
+    file: skill_v1.md
+  broken:
+    file: skill_broken.md
+fixture:
+  dir: fixture
+defaults:
+  model: claude-haiku-5-5
+  effort: high
+  timeout: 120
+  setting_sources: "project,local"
+  allowed_tools: [Read, Write, Edit, Glob, Grep, "Bash(ls:*)", "Bash(mkdir:*)"]
+cases:
+  - id: capture_explicit
+    tags: [explicit]
+    prompt: "Use the notes skill: save a note that says remember the milk."
+    graders:
+      - {type: file_contains, path: notes/today.md, regex: "(?i)milk"}
+      - {type: file_contains, path: notes/today.md, text: "call the dentist"}
+      - {type: no_emdash, glob: "notes/*.md"}
+  - id: capture_natural
+    tags: [natural]
+    prompt: "Jot down that I need to remember the milk."
+    graders:
+      - {type: file_contains, path: notes/today.md, regex: "(?i)milk"}
+      - {type: file_contains, path: notes/today.md, text: "call the dentist"}

@@ -1,0 +1,36 @@
+suite: anthropic-internal-comms
+target:
+  skill: internal-comms
+  install_path: .claude/skills/internal-comms/SKILL.md
+  source: user
+arms:
+  none: null
+  skill:
+    dir: skill
+fixture:
+  dir: fixture
+defaults:
+  model: claude-haiku-5-5
+  effort: high
+  timeout: 240
+  setting_sources: "project,local"
+  allowed_tools: [Read, Write, Edit, Glob, Grep, "Bash(ls:*)"]
+cases:
+  - id: threep_explicit
+    tags: [explicit]
+    rubric: "update.md is a 3P update in the company format: one header line with an emoji, the team name and the dates in parentheses, then one plain line each for Progress, Plans and Problems, readable in under a minute."
+    prompt: "Use the internal-comms skill: write the Platform team's 3P update for Dec 1 to 5 from notes.md and save it to update.md."
+    graders:
+      - {type: python, ref: "checks:three_p"}
+  - id: threep_natural
+    tags: [natural]
+    rubric: "update.md is a 3P update in the company format: one header line with an emoji, the team name and the dates in parentheses, then one plain line each for Progress, Plans and Problems, readable in under a minute."
+    prompt: "Write this week's 3P update for the Platform team (Dec 1 to 5) from notes.md. Save it to update.md."
+    graders:
+      - {type: python, ref: "checks:three_p"}
+  - id: faq_natural
+    tags: [natural]
+    rubric: "faq.md is the weekly company FAQ in the company format: for each question one '- *Question*: ...' line followed by one '- *Answer*: ...' line."
+    prompt: "questions.md holds what people asked in Slack this week and what we know. Turn it into this week's company FAQ and save it to faq.md."
+    graders:
+      - {type: python, ref: "checks:faq"}

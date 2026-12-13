@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import json
+
+MAX_BODY = 16 * 1024 * 1024
+MAX_DEPTH = 6
+ENDPOINTS = {("POST", "/v1/messages")}
+QUERIES = frozenset({"beta=true"})
+MAX_OUTPUT_TOKENS = 128000
+MAX_FAMILY_VALUE = 1024
+
+ALLOWED_BETAS = frozenset({
+    "advanced-tool-use-2025-11-20", "cache-diagnosis-2026-04-07", "claude-code-20250219",
+    "context-management-2025-06-27", "effort-2025-11-24", "extended-cache-ttl-2025-04-11",
+    "interleaved-thinking-2025-05-14", "mid-conversation-system-clear-at-2026-08-21",
+    "mid-conversation-tool-changes-2026-07-01", "oauth-2025-04-20", "per-turn-control-2026-07-01",
+    "prompt-caching-scope-2026-01-05", "thinking-binding-controls-2026-08-01",
+    "thinking-display-updates-2026-08-18", "thinking-token-count-2026-05-13", "tool-provenance-2026-10-26",
+})
+
+FORWARD_HEADERS = frozenset({"accept", "accept-encoding", "anthropic-beta", "anthropic-dangerous-direct-browser-access",
+                             "anthropic-version", "content-type", "user-agent", "x-app", "x-client-request-id"})
+FORWARD_PREFIXES = ("x-stainless-", "x-claude-code-", "x-claude-1p-")
+
+ALLOWED_TOP_KEYS = frozenset({"model", "messages", "system", "max_tokens", "tools", "tool_choice", "temperature",
+                              "top_p", "top_k", "stop_sequences", "stream", "metadata", "thinking",
+                              "context_management", "diagnostics", "output_config"})
+MESSAGE_KEYS = {"role", "content", "output_config"}
+CACHE_KEYS = {"type", "ttl", "scope"}
+BLOCK_KEYS = {
+    "text": {"type", "text", "cache_control"},
+    "tool_use": {"type", "id", "name", "input", "cache_control", "caller"},
+    "tool_result": {"type", "tool_use_id", "content", "is_error", "cache_control"},
+    "thinking": {"type", "thinking", "signature"},
+    "redacted_thinking": {"type", "data"},
+    "image": {"type", "source", "cache_control"},
+    "document": {"type", "source", "title", "context", "citations", "cache_control"},
+}
+SOURCE_TYPES = {"base64", "text"}
+SOURCE_KEYS = {"type", "media_type", "data"}
+TOOL_KEYS = {"name", "description", "input_schema", "cache_control", "defer_loading", "strict", "input_examples"}
+TOOL_CHOICE_TYPES = {"auto", "any", "tool", "none"}
+TOOL_CHOICE_KEYS = {"type", "name", "disable_parallel_tool_use"}
+THINKING_TYPES = {"adaptive", "enabled", "disabled"}
+THINKING_KEYS = {"type", "display", "budget_tokens"}
+EDIT_TYPES = {"clear_thinking_20251015", "clear_tool_uses_20250919"}
+EDIT_KEYS = {"type", "keep", "trigger", "clear_at_least", "exclude_tools", "clear_tool_inputs"}
+
+
+class Denied(Exception):
+    pass
+
+
+class _DuplicateKey(Exception):
+    pass
+
+
+def _no_duplicates(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise _DuplicateKey(k)
+        out[k] = v
+    return out
+
+
+def _keys(obj, allowed, where):
+    if not isinstance(obj, dict):
+        raise Denied(f"{where} must be an object")
+    for k in obj:
+        if k not in allowed:
+            raise Denied(f"unknown key {k!r} in {where}")
+
+
+def _cache(cc, where):
+    _keys(cc, CACHE_KEYS, f"{where}.cache_control")
+    if cc.get("type") != "ephemeral":
+        raise Denied(f"unsupported cache_control type in {where}")
+
+
+def _source(src, where):
+    if not isinstance(src, dict) or src.get("type") not in SOURCE_TYPES:
+        kind = src.get("type") if isinstance(src, dict) else src
+        raise Denied(f"{where} source type {kind!r} not allowed (only base64 or text)")
+    _keys(src, SOURCE_KEYS, f"{where}.source")
+
+
+def _block(b, where, depth):
+    if depth > MAX_DEPTH:
+        raise Denied(f"content nested too deep at {where}")
+    if not isinstance(b, dict):
+        raise Denied(f"content block at {where} must be an object")
+    t = b.get("type")
+    if t == "tool_reference":
+        if depth < 2:
+            raise Denied(f"content block type 'tool_reference' only allowed inside tool_result content ({where})")
+        _keys(b, {"type", "tool_name"}, "tool_reference block")
+        if not isinstance(b.get("tool_name"), str):
+            raise Denied("tool_reference tool_name must be a string")
+        return
+    if t not in BLOCK_KEYS:
+        raise Denied(f"content block type {t!r} not allowed at {where}")
+    _keys(b, BLOCK_KEYS[t], f"{t} block")
+    if "cache_control" in b:
+        _cache(b["cache_control"], where)
+    if t in ("image", "document"):
+        _source(b.get("source"), f"{t} block")
+    if t == "tool_result" and "content" in b:
+        _content(b["content"], f"{where}.tool_result", depth + 1)
+
+
+def _content(content, where, depth):
+    if isinstance(content, str):
+        return
+    if not isinstance(content, list):
+        raise Denied(f"content at {where} must be a string or a list of blocks")
+    for i, b in enumerate(content):
+        _block(b, f"{where}[{i}]", depth)
+
+
+def _messages(msgs):
+    if not isinstance(msgs, list):
+        raise Denied("messages must be a list")
+    for i, m in enumerate(msgs):
+        _keys(m, MESSAGE_KEYS, f"message {i}")
+        if m.get("role") not in ("user", "assistant", "system"):
+            raise Denied(f"message {i} role not allowed")
+        if "output_config" in m:
+            _keys(m["output_config"], {"effort"}, f"message {i} output_config")
+        _content(m.get("content"), f"messages[{i}]", 1)
+
+
+def _system(s):
+    if isinstance(s, str):
+        return
+    if not isinstance(s, list):
+        raise Denied("system must be a string or a list of text blocks")
+    for i, b in enumerate(s):
+        if not isinstance(b, dict) or b.get("type") != "text":
+            raise Denied(f"system block {i} must be a text block")
+        _block(b, f"system[{i}]", 1)
+
+
+def _tools(tools):
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        raise Denied("tools must be a list of objects")
+    for t in tools:
+        if "type" in t:
+            raise Denied(f"tool with a type field is not allowed (server-side or typed tool): {t.get('type')}")
+        _keys(t, TOOL_KEYS, f"tool {t.get('name')!r}")
+        if "cache_control" in t:
+            _cache(t["cache_control"], "tool")
+
+
+def _small(body):
+    if "tool_choice" in body:
+        tc = body["tool_choice"]
+        _keys(tc, TOOL_CHOICE_KEYS, "tool_choice")
+        if tc.get("type") not in TOOL_CHOICE_TYPES:
+            raise Denied(f"tool_choice type {tc.get('type')!r} not allowed")
+    if "metadata" in body:
+        _keys(body["metadata"], {"user_id"}, "metadata")
+    if "thinking" in body:
+        th = body["thinking"]
+        _keys(th, THINKING_KEYS, "thinking")
+        if th.get("type") not in THINKING_TYPES:
+            raise Denied(f"thinking type {th.get('type')!r} not allowed")
+    if "output_config" in body:
+        _keys(body["output_config"], {"effort"}, "output_config")
+    if "diagnostics" in body:
+        _keys(body["diagnostics"], {"previous_message_id"}, "diagnostics")
+    if "context_management" in body:
+        cm = body["context_management"]
+        _keys(cm, {"edits"}, "context_management")
+        for e in cm.get("edits", []):
+            _keys(e, EDIT_KEYS, "context_management edit")
+            if e.get("type") not in EDIT_TYPES:
+                raise Denied(f"context_management edit type {e.get('type')!r} not allowed")
+
+
+def check_body(data):
+    for k in data:
+        if k not in ALLOWED_TOP_KEYS:
+            raise Denied(f"unknown top-level key {k!r} is not allowed")
+    _messages(data.get("messages"))
+    if "system" in data:
+        _system(data["system"])
+    if "tools" in data:
+        _tools(data["tools"])
+    _small(data)
+
+
+def _no_constants(name):
+    raise ValueError(name)
+
+
+def _model_ok(model, allowed):
+    if not isinstance(model, str) or not model:
+        return False
+    return model in allowed or any(a in model for a in allowed if not a.startswith("claude-"))
+
+
+def check_request(method: str, path: str, headers: dict, body: bytes, endpoints=ENDPOINTS, models=None,
+                  max_tokens=MAX_OUTPUT_TOKENS):
+    base, has_query, query = path.partition("?")
+    if endpoints is not None and (method, base) not in endpoints:
+        return False, f"endpoint not allowed: {method} {base}"
+    if endpoints is not None and has_query and query not in QUERIES:
+        return False, f"query string not allowed: {query[:80]!r}"
+    h = {k.lower(): v for k, v in headers.items()}
+    enc = h.get("content-encoding", "identity").strip().lower()
+    if enc not in ("", "identity"):
+        return False, f"content-encoding {enc} cannot be inspected"
+    if len(body) > MAX_BODY:
+        return False, "request body too large"
+    for token in (t.strip() for t in h.get("anthropic-beta", "").split(",")):
+        if token and token not in ALLOWED_BETAS:
+            return False, f"beta feature not allowed: {token}"
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
+    except _DuplicateKey as e:
+        return False, f"duplicate JSON key in the request body: {e.args[0]}"
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False, "request body is not valid JSON"
+    if not isinstance(data, dict):
+        return False, "request body is not a JSON object"
+    try:
+        check_body(data)
+    except Denied as e:
+        return False, str(e)
+    if models is not None and not models:
+        return False, "no model was set for this run, so no request is forwarded"
+    if models is not None and not _model_ok(data.get("model"), models):
+        return False, f"model not allowed for this run: {str(data.get('model'))[:80]!r}"
+    limit = data.get("max_tokens")
+    if max_tokens is not None and (type(limit) is not int or not 0 < limit <= max_tokens):
+        return False, f"max_tokens must be an integer from 1 to {max_tokens}, got {str(limit)[:40]!r}"
+    return True, ""
+
+
+def request_meta(body: bytes) -> dict:
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return {"model": None, "max_tokens": None, "stream": False}
+    if not isinstance(data, dict):
+        return {"model": None, "max_tokens": None, "stream": False}
+    return {"model": data.get("model"), "max_tokens": data.get("max_tokens"), "stream": bool(data.get("stream"))}
+
+
+def forward_headers(pairs):
+    seen = set()
+    out = {}
+    for name, value in pairs:
+        low = name.strip().lower()
+        if low in seen:
+            return False, f"duplicate header: {low}", {}
+        seen.add(low)
+        if "\r" in value or "\n" in value or "\r" in name or "\n" in name:
+            return False, f"header {low} contains a line break", {}
+        family = low.startswith(FORWARD_PREFIXES)
+        if low in FORWARD_HEADERS or family:
+            if any(not 32 <= ord(c) <= 126 for c in value):
+                return False, f"header {low[:60]} carries a value outside printable ASCII", {}
+            if family and (len(value) > MAX_FAMILY_VALUE or not all(c.isalnum() or c == "-" for c in low)
+                           or not low.isascii()):
+                return False, f"header {low[:60]} has a name or value outside the allowed shape", {}
+            out[low] = value.strip()
+    return True, "", out
