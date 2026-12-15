@@ -3,6 +3,7 @@ import os
 import socket
 import ssl
 import stat
+import threading
 import time
 
 import pytest
@@ -582,3 +583,61 @@ def test_negative_content_length_gets_a_400_over_the_wire(px):
     s = px.new()
     status, _, _ = https(px, s, headers={"Content-Length": "-1"})
     assert status == 400 and px.log == []
+
+
+def test_the_request_limit_reply_is_sent_after_the_session_lock_is_released():
+    p = limited(max_requests=1)
+    try:
+        s = p.open_session({"m"})
+        held = []
+
+        def reply(tls, status, reason):
+            if status == 429:
+                held.append(s.lock.locked())
+            PolicyProxy._reply(tls, status, reason)
+
+        p._reply = reply
+        assert [https(p, s)[0] for _ in range(2)] == [200, 429]
+        assert held == [False]
+    finally:
+        p.stop()
+
+
+def test_a_handler_thread_that_cannot_start_gives_its_slots_back(monkeypatch):
+    p = PolicyProxy(upstream=lambda: None, credentials=lambda: REAL, max_connections=1, idle_timeout=5).start()
+    try:
+        s = p.open_session()
+        real = threading.Thread
+
+        class NoHandlers(real):
+            def start(self):
+                if getattr(self._target, "__name__", "") == "_handle":
+                    raise RuntimeError("can't start new thread")
+                super().start()
+
+        monkeypatch.setattr(threading, "Thread", NoHandlers)
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(5)
+        c.connect(s.path)
+        assert c.recv(100).startswith(b"HTTP/1.1 503")
+        c.close()
+        assert "handler" in s.denials[-1]["reason"]
+        monkeypatch.setattr(threading, "Thread", real)
+        again, resp = connect(s.path)
+        again.close()
+        assert resp.startswith(b"HTTP/1.1 200"), resp
+    finally:
+        p.stop()
+
+
+@pytest.mark.parametrize("length,status", [(str(MAX_BODY + 1), 413), ("-1", 400), ("abc", 400)])
+def test_expect_continue_is_not_answered_for_a_length_that_will_be_refused(px, length, status):
+    s = px.new()
+    got, head, _ = https(px, s, headers={"Content-Length": length, "Expect": "100-continue"}, raw=b"")
+    assert got == status and "100 Continue" not in head and px.log == []
+
+
+def test_expect_continue_is_still_answered_for_an_acceptable_request(px):
+    s = px.new()
+    got, _, rest = https(px, s, headers={"Expect": "100-continue"})
+    assert got == 100 and rest.startswith(b"HTTP/1.1 200") and len(px.log) == 1

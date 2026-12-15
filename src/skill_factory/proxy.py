@@ -217,7 +217,12 @@ class PolicyProxy:
                 s.slots.release()
                 self._busy(conn, s, "too many concurrent connections")
                 continue
-            threading.Thread(target=self._handle, args=(conn, s), daemon=True).start()
+            try:
+                threading.Thread(target=self._handle, args=(conn, s), daemon=True).start()
+            except RuntimeError:
+                self._slots.release()
+                s.slots.release()
+                self._busy(conn, s, "no handler thread could be started")
 
     @staticmethod
     def _busy(conn, s, reason):
@@ -294,6 +299,17 @@ class PolicyProxy:
             lines.append(line)
 
     @staticmethod
+    def _declared(headers):
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            return None
+        n = int(headers.get("content-length", "0") or 0)
+        if n < 0:
+            raise ValueError("negative content-length")
+        if n > MAX_BODY:
+            raise BodyTooLarge()
+        return n
+
+    @staticmethod
     def _read_body(r, headers):
         out = bytearray()
 
@@ -325,10 +341,7 @@ class PolicyProxy:
                     raise ValueError("trailer too large")
                 take(size)
                 r.line(8)
-        n = int(headers.get("content-length", "0") or 0)
-        if n < 0:
-            raise ValueError("negative content-length")
-        take(n)
+        take(PolicyProxy._declared(headers))
         return bytes(out)
 
     def _serve_tls(self, tls, s):
@@ -346,6 +359,7 @@ class PolicyProxy:
                 return
             pairs = [tuple(x.strip() for x in ln.decode("latin-1").split(":", 1)) for ln in lines[1:] if b":" in ln]
             headers = {k.lower(): v for k, v in pairs}
+            self._declared(headers)
             if headers.get("expect", "").lower() == "100-continue":
                 tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
             body = self._read_body(r, headers)
@@ -391,9 +405,11 @@ class PolicyProxy:
             s.token_expired = True
             return refuse("real access token expired; refresh the login with a normal claude session", 401)
         with s.lock:
-            if s.forwarded >= self.max_requests:
-                return refuse(f"request limit for this run reached ({self.max_requests})", 429)
-            s.forwarded += 1
+            over = s.forwarded >= self.max_requests
+            if not over:
+                s.forwarded += 1
+        if over:
+            return refuse(f"request limit for this run reached ({self.max_requests})", 429)
         out_headers = dict(fwd)
         out_headers["Authorization"] = f"Bearer {token}"
         out_headers["Host"] = TARGET[0]
