@@ -377,3 +377,93 @@ def test_family_headers_keep_plain_values_only():
                         ("x-claude-code-a b", "v"), ("x-claude-1p-a_b", "v"), ("user-agent", "a\x01b")):
         ok, reason, out = forward_headers([(name, value)])
         assert not ok and out == {} and "header" in reason
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5-5-20261001", "claude-3-7-sonnet-20250219"])
+def test_an_alias_matches_a_whole_name_part_of_a_claude_id(model):
+    assert limited(dict(OK_BODY, model=model), models=("sonnet",)) == (True, "")
+
+
+@pytest.mark.parametrize("model", ["opus-xx-sonnet", "xclaude-sonnet-5", "claude-sonnets-5", "claude-opus-5-5",
+                                   "claude-opus-5-5 sonnet", "claude-opus-5-5/sonnet", "claude-sonnet-5-5\n",
+                                   "Claude-Sonnet-5-5", "claude--sonnet", "claude-sonnet-"])
+def test_an_alias_does_not_match_inside_another_word_or_outside_a_claude_id(model):
+    ok, reason = limited(dict(OK_BODY, model=model), models=("sonnet",))
+    assert not ok and "model" in reason
+
+
+def tool_use(caller):
+    return with_msgs(user({"type": "text", "text": "q"}),
+                     {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {},
+                                                        "caller": caller}]})
+
+
+@pytest.mark.parametrize("caller", [{"type": "direct"}, {"type": "code_execution_20250825", "tool_id": "srvtoolu_1"}])
+def test_a_plain_tool_use_caller_is_allowed(caller):
+    assert check(tool_use(caller)) == (True, "")
+
+
+@pytest.mark.parametrize("caller", ["direct", None, [], {"type": "direct", "extra": 1}, {"type": {"a": 1}}, {},
+                                    {"type": "direct", "tool_id": ["x"]}, {"type": "x" * 200}, {"tool_id": "t"}])
+def test_a_tool_use_caller_of_any_other_shape_is_refused(caller):
+    ok, reason = check(tool_use(caller))
+    assert not ok and "caller" in reason
+
+
+@pytest.mark.parametrize("budget", [1, 1024, 128000])
+def test_a_thinking_budget_within_the_cap_is_allowed(budget):
+    assert check(dict(OK_BODY, thinking={"type": "enabled", "budget_tokens": budget})) == (True, "")
+
+
+@pytest.mark.parametrize("budget", [0, -1, 128001, 10**9, "1000", 1.5, True, None, {"a": 1}])
+def test_a_thinking_budget_of_any_other_kind_is_refused(budget):
+    ok, reason = check(dict(OK_BODY, thinking={"type": "enabled", "budget_tokens": budget}))
+    assert not ok and "budget_tokens" in reason
+
+
+@pytest.mark.parametrize("display", [5, None, {"a": 1}, "x" * 200])
+def test_a_thinking_display_must_be_a_short_string(display):
+    ok, reason = check(dict(OK_BODY, thinking={"type": "adaptive", "display": display}))
+    assert not ok and "display" in reason
+
+
+def document(citations):
+    return with_msgs(user({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "d"},
+                           "citations": citations}))
+
+
+@pytest.mark.parametrize("citations", [{"enabled": True}, {"enabled": False}])
+def test_document_citations_can_only_be_switched_on_or_off(citations):
+    assert check(document(citations)) == (True, "")
+
+
+@pytest.mark.parametrize("citations", [{"enabled": "yes"}, {"enabled": True, "x": 1}, [], "on", None, {}, {"enabled": 1}])
+def test_document_citations_of_any_other_shape_are_refused(citations):
+    ok, reason = check(document(citations))
+    assert not ok and "citations" in reason
+
+
+@pytest.mark.parametrize("model", ["claude-opus-4-sonnet", "claude-opus-sonnet-5", "claude-x-sonnet-5", "claude-5-opus-sonnet"])
+def test_an_alias_must_be_the_family_part_of_the_id(model):
+    ok, reason = limited(dict(OK_BODY, model=model), models=("sonnet",))
+    assert not ok and "model" in reason
+
+
+@pytest.mark.parametrize("body", [
+    with_msgs(user({"type": []})),
+    with_msgs(user({"type": {"a": 1}})),
+    with_msgs(user({"type": "image", "source": {"type": []}})),
+    dict(OK_BODY, tool_choice={"type": []}),
+    dict(OK_BODY, thinking={"type": []}),
+    dict(OK_BODY, context_management={"edits": [{"type": []}]}),
+    with_msgs({"role": [], "content": "x"}),
+])
+def test_a_type_that_is_not_a_string_is_refused_with_a_reason(body):
+    ok, reason = check(body)
+    assert not ok and reason
+
+
+@pytest.mark.parametrize("edits", [None, 5, True, "x", {"type": "clear_thinking_20251015"}])
+def test_context_management_edits_must_be_a_list(edits):
+    ok, reason = check(dict(OK_BODY, context_management={"edits": edits}))
+    assert not ok and "edits" in reason

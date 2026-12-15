@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 
+MODEL_TAIL = r"(?:-[a-z0-9]+)*"
+MAX_SHORT = 128
 MAX_BODY = 16 * 1024 * 1024
 MAX_DEPTH = 6
 ENDPOINTS = {("POST", "/v1/messages")}
@@ -64,6 +67,10 @@ def _no_duplicates(pairs):
     return out
 
 
+def _among(value, allowed):
+    return isinstance(value, str) and value in allowed
+
+
 def _keys(obj, allowed, where):
     if not isinstance(obj, dict):
         raise Denied(f"{where} must be an object")
@@ -79,10 +86,16 @@ def _cache(cc, where):
 
 
 def _source(src, where):
-    if not isinstance(src, dict) or src.get("type") not in SOURCE_TYPES:
+    if not isinstance(src, dict) or not _among(src.get("type"), SOURCE_TYPES):
         kind = src.get("type") if isinstance(src, dict) else src
         raise Denied(f"{where} source type {kind!r} not allowed (only base64 or text)")
     _keys(src, SOURCE_KEYS, f"{where}.source")
+
+
+def _caller(c):
+    _keys(c, {"type", "tool_id"}, "tool_use caller")
+    if "type" not in c or not all(isinstance(v, str) and len(v) <= MAX_SHORT for v in c.values()):
+        raise Denied("tool_use caller must be a type and an optional tool_id, both short strings")
 
 
 def _block(b, where, depth):
@@ -98,13 +111,19 @@ def _block(b, where, depth):
         if not isinstance(b.get("tool_name"), str):
             raise Denied("tool_reference tool_name must be a string")
         return
-    if t not in BLOCK_KEYS:
-        raise Denied(f"content block type {t!r} not allowed at {where}")
+    if not _among(t, BLOCK_KEYS):
+        raise Denied(f"content block type {str(t)[:80]!r} not allowed at {where}")
     _keys(b, BLOCK_KEYS[t], f"{t} block")
     if "cache_control" in b:
         _cache(b["cache_control"], where)
     if t in ("image", "document"):
         _source(b.get("source"), f"{t} block")
+    if t == "tool_use" and "caller" in b:
+        _caller(b["caller"])
+    if t == "document" and "citations" in b:
+        _keys(b["citations"], {"enabled"}, "document citations")
+        if type(b["citations"].get("enabled")) is not bool:
+            raise Denied("document citations must carry enabled as true or false")
     if t == "tool_result" and "content" in b:
         _content(b["content"], f"{where}.tool_result", depth + 1)
 
@@ -156,15 +175,21 @@ def _small(body):
     if "tool_choice" in body:
         tc = body["tool_choice"]
         _keys(tc, TOOL_CHOICE_KEYS, "tool_choice")
-        if tc.get("type") not in TOOL_CHOICE_TYPES:
+        if not _among(tc.get("type"), TOOL_CHOICE_TYPES):
             raise Denied(f"tool_choice type {tc.get('type')!r} not allowed")
     if "metadata" in body:
         _keys(body["metadata"], {"user_id"}, "metadata")
     if "thinking" in body:
         th = body["thinking"]
         _keys(th, THINKING_KEYS, "thinking")
-        if th.get("type") not in THINKING_TYPES:
+        if not _among(th.get("type"), THINKING_TYPES):
             raise Denied(f"thinking type {th.get('type')!r} not allowed")
+        if "budget_tokens" in th:
+            n = th["budget_tokens"]
+            if type(n) is not int or not 0 < n <= MAX_OUTPUT_TOKENS:
+                raise Denied(f"thinking budget_tokens must be an integer from 1 to {MAX_OUTPUT_TOKENS}")
+        if "display" in th and not (isinstance(th["display"], str) and len(th["display"]) <= MAX_SHORT):
+            raise Denied("thinking display must be a short string")
     if "output_config" in body:
         _keys(body["output_config"], {"effort"}, "output_config")
     if "diagnostics" in body:
@@ -172,9 +197,11 @@ def _small(body):
     if "context_management" in body:
         cm = body["context_management"]
         _keys(cm, {"edits"}, "context_management")
+        if not isinstance(cm.get("edits", []), list):
+            raise Denied("context_management edits must be a list")
         for e in cm.get("edits", []):
             _keys(e, EDIT_KEYS, "context_management edit")
-            if e.get("type") not in EDIT_TYPES:
+            if not _among(e.get("type"), EDIT_TYPES):
                 raise Denied(f"context_management edit type {e.get('type')!r} not allowed")
 
 
@@ -197,11 +224,13 @@ def _no_constants(name):
 def _model_ok(model, allowed):
     if not isinstance(model, str) or not model:
         return False
-    return model in allowed or any(a in model for a in allowed if not a.startswith("claude-"))
+    if model in allowed:
+        return True
+    return any(re.fullmatch(rf"claude-(?:[0-9]+-)*{re.escape(a)}{MODEL_TAIL}", model)
+               for a in allowed if a and not a.startswith("claude-"))
 
 
-def check_request(method: str, path: str, headers: dict, body: bytes, endpoints=ENDPOINTS, models=None,
-                  max_tokens=MAX_OUTPUT_TOKENS):
+def check_head(method: str, path: str, headers: dict, endpoints=ENDPOINTS):
     base, has_query, query = path.partition("?")
     if endpoints is not None and (method, base) not in endpoints:
         return False, f"endpoint not allowed: {method} {base}"
@@ -211,11 +240,19 @@ def check_request(method: str, path: str, headers: dict, body: bytes, endpoints=
     enc = h.get("content-encoding", "identity").strip().lower()
     if enc not in ("", "identity"):
         return False, f"content-encoding {enc} cannot be inspected"
-    if len(body) > MAX_BODY:
-        return False, "request body too large"
     for token in (t.strip() for t in h.get("anthropic-beta", "").split(",")):
         if token and token not in ALLOWED_BETAS:
             return False, f"beta feature not allowed: {token}"
+    return True, ""
+
+
+def check_request(method: str, path: str, headers: dict, body: bytes, endpoints=ENDPOINTS, models=None,
+                  max_tokens=MAX_OUTPUT_TOKENS):
+    ok, reason = check_head(method, path, headers, endpoints)
+    if not ok:
+        return False, reason
+    if len(body) > MAX_BODY:
+        return False, "request body too large"
     try:
         data = json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
     except _DuplicateKey as e:

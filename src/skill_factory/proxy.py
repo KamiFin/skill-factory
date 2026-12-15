@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import collections
+import functools
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -15,12 +17,14 @@ from pathlib import Path
 
 from . import certs, sandbox
 from .fsutil import write_private
-from .policy import ENDPOINTS, MAX_BODY, check_request, forward_headers, request_meta
+from .policy import ENDPOINTS, MAX_BODY, check_head, check_request, forward_headers, request_meta
 
 TARGET = ("api.anthropic.com", 443)
 MAX_HEADER = 8192
 MAX_HEADERS = 100
 MAX_DENIALS = 200
+MAX_CHUNKS = 4096
+CHUNK_SIZE = re.compile(rb"[0-9a-fA-F]{1,16}")
 HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
        "content-length", "host", "proxy-authorization", "proxy-authenticate"}
 FAR_FUTURE_MS = 4_102_444_800_000
@@ -35,6 +39,14 @@ class HeadTooLarge(Exception):
 
 
 class BodyTooLarge(Exception):
+    pass
+
+
+class SessionBodyLimit(Exception):
+    pass
+
+
+class Unread(Exception):
     pass
 
 
@@ -119,6 +131,9 @@ class Session:
         self.id = sid
         self.models = frozenset(models or ())
         self.forwarded = 0
+        self.pinned = None
+        self.api_denied = 0
+        self.buffered = 0
         self.slots = threading.BoundedSemaphore(connections)
         self.lock = threading.Lock()
         self.path = str(directory / f"s-{sid}.sock")
@@ -135,17 +150,21 @@ class Session:
                                   "expiresAt": FAR_FUTURE_MS, **shape}}
         self.cred_path = str(write_private(cred_dir / ".credentials.json", json.dumps(body)))
 
-    def deny(self, reason, method="", path="", target=""):
-        self.denied_total += 1
-        self.denials.append({"epoch": time.time(), "reason": reason, "method": method, "path": path,
-                             "target": target})
+    def deny(self, reason, method="", path="", target="", api=False):
+        with self.lock:
+            self.denied_total += 1
+            self.api_denied += api
+            self.denials.append({"epoch": time.time(), "reason": reason, "method": method, "path": path,
+                                 "target": target})
 
 
 class PolicyProxy:
     def __init__(self, upstream=None, credentials=None, endpoints=ENDPOINTS, max_connections=128,
                  idle_timeout=120.0, upstream_timeout=300.0, max_requests=500, session_connections=16,
-                 request_timeout=60.0):
+                 request_timeout=60.0, max_denials=500, session_body=4 * MAX_BODY):
         self.max_requests = max_requests
+        self.max_denials = max_denials
+        self.session_body = session_body
         self.request_timeout = request_timeout
         self.session_connections = session_connections
         self._upstream = upstream or self._default_upstream
@@ -210,6 +229,10 @@ class PolicyProxy:
                 conn, _ = s.srv.accept()
             except (OSError, AttributeError):
                 return
+            if s.api_denied >= self.max_denials:
+                self._busy(conn, s, f"this run was refused too many times ({self.max_denials}), "
+                                    "so it gets no more connections")
+                continue
             if not s.slots.acquire(blocking=False):
                 self._busy(conn, s, "too many concurrent connections from this run")
                 continue
@@ -302,15 +325,18 @@ class PolicyProxy:
     def _declared(headers):
         if "chunked" in headers.get("transfer-encoding", "").lower():
             return None
-        n = int(headers.get("content-length", "0") or 0)
-        if n < 0:
-            raise ValueError("negative content-length")
+        raw = headers.get("content-length")
+        if raw is None:
+            return 0
+        if not (raw.isascii() and raw.isdigit() and len(raw) <= 20):
+            raise ValueError("content-length is not a plain number")
+        n = int(raw)
         if n > MAX_BODY:
             raise BodyTooLarge()
         return n
 
     @staticmethod
-    def _read_body(r, headers):
+    def _read_body(r, headers, reserve=None):
         out = bytearray()
 
         def take(n):
@@ -320,33 +346,81 @@ class PolicyProxy:
                 piece = r.piece(min(n, PIECE))
                 if not piece:
                     raise ValueError("body ended before its declared length")
+                if reserve is not None:
+                    reserve(len(piece))
                 out.extend(piece)
                 n -= len(piece)
 
         if "chunked" in headers.get("transfer-encoding", "").lower():
-            while True:
+            for _ in range(MAX_CHUNKS + 1):
                 r.check()
-                size = int(r.line(64).split(b";")[0].strip() or b"0", 16)
-                if size < 0:
-                    raise ValueError("negative chunk size")
+                line = r.line(64)
+                size = line[:-2].split(b";")[0] if line.endswith(b"\r\n") else b""
+                if not CHUNK_SIZE.fullmatch(size):
+                    raise ValueError("malformed chunk size")
+                size = int(size, 16)
                 if size == 0:
                     seen = 0
                     for _ in range(MAX_HEADERS + 1):
                         line = r.line(MAX_HEADER + 1)
                         seen += len(line)
-                        if line in (b"\r\n", b"\n", b""):
+                        if line == b"\r\n":
                             return bytes(out)
-                        if seen > MAX_HEADER:
+                        if not line or seen > MAX_HEADER:
                             break
-                    raise ValueError("trailer too large")
+                    raise ValueError("trailer too large or unfinished")
                 take(size)
-                r.line(8)
+                if r.line(2) != b"\r\n":
+                    raise ValueError("chunk not followed by CRLF")
+            raise ValueError("too many chunks")
         take(PolicyProxy._declared(headers))
         return bytes(out)
 
     def _serve_tls(self, tls, s):
+        held = [0]
+
+        def reserve(n):
+            with s.lock:
+                if s.buffered + n > self.session_body:
+                    raise SessionBodyLimit()
+                s.buffered += n
+            held[0] += n
+
+        try:
+            self._serve(tls, s, reserve)
+        finally:
+            with s.lock:
+                s.buffered -= held[0]
+
+    def _early(self, method, path, headers, pairs, s):
+        if "x-api-key" in headers:
+            return "client-supplied x-api-key is not allowed"
+        headers_ok, headers_reason, _ = forward_headers(pairs)
+        if not headers_ok:
+            return headers_reason
+        if headers.get("authorization") != f"Bearer {s.fake_token}":
+            return "foreign credential: the request does not carry this run's token"
+        return check_head(method, path, headers, self.endpoints)[1]
+
+    def _send(self, tls, data, left):
+        view = memoryview(data)
+        while view:
+            if left[0] <= 0:
+                raise Unread()
+            tls.settimeout(min(self.idle_timeout, left[0]))
+            t0 = time.monotonic()
+            try:
+                n = tls.send(view)
+            except TimeoutError:
+                raise Unread() from None
+            finally:
+                left[0] -= time.monotonic() - t0
+            view = view[n:]
+
+    def _serve(self, tls, s, reserve):
         r = Reader(tls.recv, Deadline(tls, self.idle_timeout, self.request_timeout))
         method = path = ""
+        deny = functools.partial(s.deny, api=True)
         try:
             lines = self._read_head(r)
             if not lines:
@@ -354,47 +428,53 @@ class PolicyProxy:
             try:
                 method, path, _ = lines[0].decode("latin-1").split()
             except ValueError:
-                s.deny("malformed request line")
+                deny("malformed request line")
                 self._reply(tls, 400, "malformed request line")
                 return
             pairs = [tuple(x.strip() for x in ln.decode("latin-1").split(":", 1)) for ln in lines[1:] if b":" in ln]
             headers = {k.lower(): v for k, v in pairs}
+            early = self._early(method, path, headers, pairs, s)
+            if early:
+                tls.settimeout(self.idle_timeout)
+                deny(early, method, path, "api.anthropic.com:443")
+                self._reply(tls, 403, early)
+                return
             self._declared(headers)
             if headers.get("expect", "").lower() == "100-continue":
                 tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
-            body = self._read_body(r, headers)
+            body = self._read_body(r, headers, reserve)
+        except SessionBodyLimit:
+            tls.settimeout(self.idle_timeout)
+            reason = "too much unfinished request data for this run"
+            deny(reason, method, path)
+            self._reply(tls, 429, reason)
+            return
         except HeadTooLarge:
-            s.deny("request header too large")
+            deny("request header too large")
             self._reply(tls, 431, "request header too large")
             return
         except BodyTooLarge:
-            s.deny("request body too large", method, path)
+            deny("request body too large", method, path)
             self._reply(tls, 413, "request body too large")
             return
         except TimeoutError:
             if r.seen:
                 tls.settimeout(self.idle_timeout)
                 reason = f"request not received within {self.request_timeout:g} s"
-                s.deny(reason, method, path)
+                deny(reason, method, path)
                 self._reply(tls, 408, reason)
             return
         except ValueError:
-            s.deny("malformed request body", method, path)
+            deny("malformed request body", method, path)
             self._reply(tls, 400, "malformed request body")
             return
         tls.settimeout(self.idle_timeout)
 
         def refuse(reason, status=403):
-            s.deny(reason, method, path, "api.anthropic.com:443")
+            deny(reason, method, path, "api.anthropic.com:443")
             self._reply(tls, status, reason)
 
-        if "x-api-key" in headers:
-            return refuse("client-supplied x-api-key is not allowed")
-        headers_ok, headers_reason, fwd = forward_headers(pairs)
-        if not headers_ok:
-            return refuse(headers_reason)
-        if headers.get("authorization") != f"Bearer {s.fake_token}":
-            return refuse("foreign credential: the request does not carry this run's token")
+        fwd = forward_headers(pairs)[2]
         ok, reason = check_request(method, path, headers, body, self.endpoints, models=s.models)
         if not ok:
             return refuse(reason)
@@ -404,17 +484,24 @@ class PolicyProxy:
         if expires and expires / 1000 <= time.time():
             s.token_expired = True
             return refuse("real access token expired; refresh the login with a normal claude session", 401)
+        meta = request_meta(body)
+        model = meta["model"]
         with s.lock:
-            over = s.forwarded >= self.max_requests
-            if not over:
+            pinned = s.pinned
+            other = pinned not in (None, model)
+            over = not other and s.forwarded >= self.max_requests
+            if not other and not over:
                 s.forwarded += 1
+                s.pinned = model
+        if other:
+            return refuse(f"model differs from the one this run first used under its alias ({pinned})")
         if over:
             return refuse(f"request limit for this run reached ({self.max_requests})", 429)
         out_headers = dict(fwd)
         out_headers["Authorization"] = f"Bearer {token}"
         out_headers["Host"] = TARGET[0]
         out_headers["Content-Length"] = str(len(body))
-        seen = {"method": method, "path": path, **request_meta(body), "header_names": sorted(fwd)}
+        seen = {"method": method, "path": path, **meta, "header_names": sorted(fwd)}
         up = self._upstream()
         try:
             up.request(method, path, body=body, headers=out_headers)
@@ -429,14 +516,17 @@ class PolicyProxy:
             head += [f"{k}: {v}" for k, v in resp.getheaders() if k.lower() not in HOP]
             bodyless = method == "HEAD" or resp.status in (204, 304) or resp.status < 200
             head += ["Content-Length: 0" if bodyless else "Transfer-Encoding: chunked", "Connection: close"]
-            tls.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
+            left = [self.request_timeout]
+            self._send(tls, ("\r\n".join(head) + "\r\n\r\n").encode("latin-1"), left)
             if not bodyless:
                 while True:
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
-                    tls.sendall(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-                tls.sendall(b"0\r\n\r\n")
+                    self._send(tls, f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n", left)
+                self._send(tls, b"0\r\n\r\n", left)
+        except Unread:
+            deny(f"response not read within {self.request_timeout:g} s", method, path, "api.anthropic.com:443")
         finally:
             try:
                 up.close()

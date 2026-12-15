@@ -10,7 +10,8 @@ import pytest
 from cryptography import x509
 
 from skill_factory.policy import MAX_BODY
-from skill_factory.proxy import MAX_DENIALS, MAX_HEADER, BodyTooLarge, PolicyProxy, Reader, parse_connect
+from skill_factory.proxy import (MAX_CHUNKS, MAX_DENIALS, MAX_HEADER, PIECE, BodyTooLarge, PolicyProxy, Reader,
+                                 parse_connect)
 
 REAL = ("REAL-ACCESS-TOKEN", int((time.time() + 3600) * 1000), {"scopes": ["user:inference"], "subscriptionType": "max"})
 GOOD = {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
@@ -448,7 +449,7 @@ def test_chunks_that_add_up_past_the_limit_stop_being_read():
 
 def test_chunked_and_plain_bodies_come_back_whole():
     data = bytes(range(256)) * 700
-    src = Source(b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
+    src = Source(b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 77]), data[i:i + 77]) for i in range(0, len(data), 77))
                  + b"0\r\nX-T: 1\r\n\r\n")
     assert PolicyProxy._read_body(Reader(src.recv), {"transfer-encoding": "chunked"}) == data
     assert PolicyProxy._read_body(Reader(Source(data + b"rest").recv), {"content-length": str(len(data))}) == data
@@ -641,3 +642,176 @@ def test_expect_continue_is_still_answered_for_an_acceptable_request(px):
     s = px.new()
     got, _, rest = https(px, s, headers={"Expect": "100-continue"})
     assert got == 100 and rest.startswith(b"HTTP/1.1 200") and len(px.log) == 1
+
+
+def aliased(**kw):
+    p = limited(**kw)
+    return p, p.open_session({"haiku"})
+
+
+def test_a_run_started_with_an_alias_is_held_to_the_first_model_it_used():
+    p, s = aliased()
+    try:
+        first, other = dict(GOOD, model="claude-haiku-5-5"), dict(GOOD, model="claude-haiku-4-5")
+        assert https(p, s, body=first)[0] == 200
+        status, _, rest = https(p, s, body=other)
+        assert status == 403 and b"first used" in rest
+        assert https(p, s, body=first)[0] == 200
+        assert [r["body"] for r in p.log] == [json.dumps(first).encode()] * 2
+    finally:
+        p.stop()
+
+
+def test_a_refused_model_does_not_become_the_pinned_one():
+    p, s = aliased()
+    try:
+        assert https(p, s, body=dict(GOOD, model="claude-opus-5-5"))[0] == 403
+        assert https(p, s, body=dict(GOOD, model="claude-haiku-5-5"))[0] == 200
+    finally:
+        p.stop()
+
+
+def test_a_run_refused_too_often_gets_no_more_connections():
+    p = limited(max_denials=3)
+    try:
+        s, other = p.open_session({"m"}), p.open_session({"m"})
+        assert [https(p, s, path="/v1/files")[0] for _ in range(3)] == [403, 403, 403]
+        c, resp = connect(s.path)
+        c.close()
+        assert resp.startswith(b"HTTP/1.1 503"), resp
+        assert "refused too many times" in s.denials[-1]["reason"] and p.log == []
+        assert https(p, other)[0] == 200
+    finally:
+        p.stop()
+
+
+def test_denials_are_counted_under_the_session_lock(px):
+    s = px.new()
+    real, entered = s.lock, []
+
+    class Spy:
+        def __enter__(self):
+            entered.append(1)
+            return real.__enter__()
+
+        def __exit__(self, *a):
+            return real.__exit__(*a)
+
+    s.lock = Spy()
+    s.deny("x")
+    assert entered == [1] and s.denied_total == 1
+
+
+@pytest.mark.parametrize("change,needle", [
+    ({"headers": {"Authorization": "Bearer nope"}}, b"foreign credential"),
+    ({"headers": {"x-api-key": "k"}}, b"x-api-key"),
+    ({"path": "/v1/files"}, b"endpoint not allowed"),
+    ({"headers": {"anthropic-beta": "files-api-2025-04-14"}}, b"beta feature"),
+])
+@pytest.mark.parametrize("expect", [True, False])
+def test_a_request_the_headers_already_refuse_is_answered_before_its_body_is_read(px, change, needle, expect):
+    s = px.new()
+    headers = {"Content-Length": "1000", **change.get("headers", {})}
+    if expect:
+        headers["Expect"] = "100-continue"
+    t0 = time.time()
+    status, head, rest = https(px, s, path=change.get("path", "/v1/messages"), headers=headers, raw=b"")
+    assert status == 403 and needle in rest and "100 Continue" not in head
+    assert time.time() - t0 < 1.5 and px.log == []
+
+
+def test_more_chunks_than_the_limit_are_malformed_and_reading_stops():
+    src = Source(b"1\r\nx\r\n" * 50000 + b"0\r\n\r\n")
+    with pytest.raises(ValueError):
+        PolicyProxy._read_body(Reader(src.recv), {"transfer-encoding": "chunked"})
+    assert src.given <= (MAX_CHUNKS + 1) * 6 + PIECE
+
+
+def test_as_many_chunks_as_the_limit_are_accepted():
+    src = Source(b"1\r\nx\r\n" * MAX_CHUNKS + b"0\r\n\r\n")
+    assert PolicyProxy._read_body(Reader(src.recv), {"transfer-encoding": "chunked"}) == b"x" * MAX_CHUNKS
+
+
+@pytest.mark.parametrize("length", ["+5", "1_0", " 5", "5 ", "0x5", "５", "", "1" * 30])
+def test_content_length_must_be_plain_digits(length):
+    src = Source(b"x" * 100)
+    with pytest.raises(ValueError):
+        PolicyProxy._read_body(Reader(src.recv), {"content-length": length})
+    assert src.given == 0
+
+
+@pytest.mark.parametrize("data", [b"+3\r\nabc\r\n0\r\n\r\n", b"0_3\r\nabc\r\n0\r\n\r\n", b"0x3\r\nabc\r\n0\r\n\r\n",
+                                  b" 3\r\nabc\r\n0\r\n\r\n", b"3\nabc\r\n0\r\n\r\n", b"3\r\nabc\n0\r\n\r\n",
+                                  b"3\r\nabcXX0\r\n\r\n", b"3\r\nabc\r\n", b"3\r\nabc\r\n\r\n", b""])
+def test_chunk_framing_must_be_exact(data):
+    with pytest.raises(ValueError):
+        PolicyProxy._read_body(Reader(Source(data).recv), {"transfer-encoding": "chunked"})
+
+
+def test_a_chunk_extension_is_still_accepted():
+    data = b"3;name=v\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n"
+    assert PolicyProxy._read_body(Reader(Source(data).recv), {"transfer-encoding": "chunked"}) == b"abc0123456789"
+
+
+def test_one_run_cannot_park_more_unfinished_body_bytes_than_its_budget():
+    p = timed(idle_timeout=5.0, request_timeout=5.0, session_body=100_000)
+    try:
+        s, other = p.open_session({"m"}), p.open_session({"m"})
+        a = tunnel(p, s)
+        a.sendall(head(s, length=90_000) + b"x" * 80_000)
+        time.sleep(0.3)
+        b = tunnel(p, s)
+        b.sendall(head(s, length=90_000) + b"x" * 80_000)
+        out = drain(b)
+        assert out.startswith(b"HTTP/1.1 429") and b"unfinished" in out and p.log == []
+        assert https(p, other)[0] == 200
+        a.close()
+        time.sleep(0.3)
+        assert https(p, s)[0] == 200
+    finally:
+        p.stop()
+
+
+def test_a_client_that_does_not_read_its_response_is_dropped_after_the_send_budget():
+    log = []
+    big = FakeResp(chunks=[b"y" * 65536] * 400)
+    p = PolicyProxy(upstream=lambda: FakeUp(log, big), credentials=lambda: REAL, idle_timeout=30.0,
+                    request_timeout=1.0, session_connections=1).start()
+    try:
+        s = p.open_session({"m"})
+        tls = tunnel(p, s)
+        data = json.dumps(GOOD).encode()
+        tls.sendall(head(s, length=len(data)) + data)
+        t0 = time.time()
+        while time.time() - t0 < 15 and not any("not read" in d["reason"] for d in list(s.denials)):
+            time.sleep(0.05)
+        assert time.time() - t0 < 12 and "not read" in s.denials[-1]["reason"]
+        time.sleep(0.2)
+        tls.close()
+        assert https(p, s)[0] == 200
+    finally:
+        p.stop()
+
+
+def test_the_bare_alias_and_a_full_id_cannot_both_go_out_in_one_run():
+    p, s = aliased()
+    try:
+        assert https(p, s, body=dict(GOOD, model="claude-haiku-5-5"))[0] == 200
+        status, _, rest = https(p, s, body=dict(GOOD, model="haiku"))
+        assert status == 403 and b"first used" in rest and len(p.log) == 1
+    finally:
+        p.stop()
+
+
+def test_refusals_that_never_reach_the_api_path_do_not_use_up_the_refusal_cap():
+    p = limited(max_denials=3)
+    try:
+        s = p.open_session({"m"})
+        for _ in range(6):
+            c, resp = connect(s.path, target="example.com:443")
+            c.close()
+            assert resp.startswith(b"HTTP/1.1 403"), resp
+        assert s.denied_total == 6
+        assert https(p, s)[0] == 200
+    finally:
+        p.stop()
