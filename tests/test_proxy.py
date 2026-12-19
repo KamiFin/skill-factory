@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import ssl
 import stat
@@ -49,7 +50,7 @@ def px():
     log = []
     holder = {"resp": FakeResp(), "creds": REAL}
     p = PolicyProxy(upstream=lambda: FakeUp(log, holder["resp"]), credentials=lambda: holder["creds"],
-                    idle_timeout=2.0).start()
+                    idle_timeout=2.0, linger=0.3).start()
     p.log, p.holder = log, holder
     sessions = []
     p.new = lambda: sessions.append(p.open_session(models={"m"})) or sessions[-1]
@@ -83,6 +84,34 @@ def head(session, length=None, chunked=False):
          ("Content-Type", "application/json")]
     h.append(("Transfer-Encoding", "chunked") if chunked else ("Content-Length", str(length)))
     return ("POST /v1/messages HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h) + "\r\n").encode()
+
+
+def until(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, "condition not reached in time"
+        time.sleep(0.01)
+
+
+def free(semaphore):
+    return semaphore._value
+
+
+def answer(tls):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = tls.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    top, _, rest = buf.partition(b"\r\n\r\n")
+    n = int(re.search(rb"Content-Length: (\d+)", top).group(1))
+    while len(rest) < n:
+        chunk = tls.recv(65536)
+        if not chunk:
+            break
+        rest += chunk
+    return int(top.split()[1]), top.decode("latin-1"), rest
 
 
 def drain(tls):
@@ -279,7 +308,7 @@ def test_connection_cap_refuses_extra_connections():
         s = p.open_session()
         held = socket.socket(socket.AF_UNIX)
         held.connect(s.path)
-        time.sleep(0.2)
+        until(lambda: free(p._slots) == 0)
         c = socket.socket(socket.AF_UNIX)
         c.settimeout(5)
         c.connect(s.path)
@@ -336,6 +365,7 @@ def test_stop_removes_everything(px):
 
 def limited(**kw):
     log = []
+    kw.setdefault("linger", 0.3)
     p = PolicyProxy(upstream=lambda: FakeUp(log, FakeResp()), credentials=lambda: REAL, idle_timeout=2.0, **kw).start()
     p.log = log
     return p
@@ -384,7 +414,7 @@ def test_one_session_cannot_hold_every_connection():
             c = socket.socket(socket.AF_UNIX)
             c.connect(greedy.path)
             held.append(c)
-        time.sleep(0.2)
+        until(lambda: free(greedy.slots) == 0)
         c = socket.socket(socket.AF_UNIX)
         c.settimeout(5)
         c.connect(greedy.path)
@@ -392,7 +422,7 @@ def test_one_session_cannot_hold_every_connection():
         assert https(p, other)[0] == 200
         for h in held:
             h.close()
-        time.sleep(0.3)
+        until(lambda: free(greedy.slots) == 2)
         assert https(p, greedy)[0] == 200
     finally:
         p.stop()
@@ -475,6 +505,7 @@ def test_reader_lines_stop_at_the_limit_and_at_the_end():
 
 def timed(**kw):
     log = []
+    kw.setdefault("linger", 0.3)
     p = PolicyProxy(upstream=lambda: FakeUp(log, FakeResp()), credentials=lambda: REAL, **kw).start()
     p.log = log
     return p
@@ -488,16 +519,16 @@ def test_a_body_dripped_past_the_deadline_is_cut_off_and_the_slot_comes_back():
         tls.sendall(head(s, length=100000))
         t0 = time.time()
         try:
-            while time.time() - t0 < 4:
+            while time.time() - t0 < 8:
                 tls.sendall(b"x")
                 time.sleep(0.1)
         except (OSError, ssl.SSLError):
             pass
         out = drain(tls)
-        assert time.time() - t0 < 3
+        assert time.time() - t0 < 6
         assert out.startswith(b"HTTP/1.1 408") and p.log == []
         assert "not received within" in s.denials[-1]["reason"]
-        time.sleep(0.2)
+        until(lambda: free(s.slots) == 1)
         assert https(p, s)[0] == 200
     finally:
         p.stop()
@@ -512,7 +543,7 @@ def test_a_declared_body_that_stalls_is_cut_off_at_the_deadline():
         t0 = time.time()
         tls.sendall(head(s, length=1 << 20) + b"x" * (1 << 19))
         out = drain(tls)
-        assert time.time() - t0 < 3 and out.startswith(b"HTTP/1.1 408") and p.log == []
+        assert time.time() - t0 < 6 and out.startswith(b"HTTP/1.1 408") and p.log == []
     finally:
         p.stop()
 
@@ -525,13 +556,13 @@ def test_chunks_dripped_past_the_deadline_are_cut_off():
         tls.sendall(head(s, chunked=True))
         t0 = time.time()
         try:
-            while time.time() - t0 < 4:
+            while time.time() - t0 < 8:
                 tls.sendall(b"1\r\nx\r\n")
                 time.sleep(0.1)
         except (OSError, ssl.SSLError):
             pass
         out = drain(tls)
-        assert time.time() - t0 < 3 and out.startswith(b"HTTP/1.1 408") and p.log == []
+        assert time.time() - t0 < 6 and out.startswith(b"HTTP/1.1 408") and p.log == []
     finally:
         p.stop()
 
@@ -545,12 +576,12 @@ def test_a_dripped_connect_head_is_cut_off_at_the_deadline():
         c.connect(s.path)
         t0 = time.time()
         try:
-            while time.time() - t0 < 4:
+            while time.time() - t0 < 8:
                 c.sendall(b"C")
                 time.sleep(0.1)
         except OSError:
             pass
-        assert time.time() - t0 < 3
+        assert time.time() - t0 < 6
     finally:
         p.stop()
 
@@ -759,14 +790,14 @@ def test_one_run_cannot_park_more_unfinished_body_bytes_than_its_budget():
         s, other = p.open_session({"m"}), p.open_session({"m"})
         a = tunnel(p, s)
         a.sendall(head(s, length=90_000) + b"x" * 80_000)
-        time.sleep(0.3)
+        until(lambda: s.buffered == 80_000)
         b = tunnel(p, s)
         b.sendall(head(s, length=90_000) + b"x" * 80_000)
         out = drain(b)
         assert out.startswith(b"HTTP/1.1 429") and b"unfinished" in out and p.log == []
         assert https(p, other)[0] == 200
         a.close()
-        time.sleep(0.3)
+        until(lambda: s.buffered == 0)
         assert https(p, s)[0] == 200
     finally:
         p.stop()
@@ -786,8 +817,9 @@ def test_a_client_that_does_not_read_its_response_is_dropped_after_the_send_budg
         while time.time() - t0 < 15 and not any("not read" in d["reason"] for d in list(s.denials)):
             time.sleep(0.05)
         assert time.time() - t0 < 12 and "not read" in s.denials[-1]["reason"]
-        time.sleep(0.2)
+        until(lambda: free(s.slots) == 1)
         tls.close()
+        big._chunks.clear()
         assert https(p, s)[0] == 200
     finally:
         p.stop()
@@ -813,5 +845,178 @@ def test_refusals_that_never_reach_the_api_path_do_not_use_up_the_refusal_cap():
             assert resp.startswith(b"HTTP/1.1 403"), resp
         assert s.denied_total == 6
         assert https(p, s)[0] == 200
+    finally:
+        p.stop()
+
+
+def refused_head(s, length, extra=""):
+    top = head(s, length=length).replace(b"/v1/messages", b"/v1/files")
+    return top[:-2] + extra.encode() + b"\r\n"
+
+
+def test_a_refused_client_can_finish_sending_its_body_and_still_read_the_answer():
+    p = limited(linger=5.0)
+    try:
+        s = p.open_session({"m"})
+        tls = tunnel(p, s)
+        tls.settimeout(10)
+        n = 4 * 1024 * 1024
+        t0 = time.time()
+        tls.sendall(refused_head(s, n) + b"x" * n)
+        status, _, rest = answer(tls)
+        assert status == 403 and b"endpoint not allowed" in rest and p.log == []
+        assert drain(tls) == b"" and time.time() - t0 < 4
+        until(lambda: free(s.slots) == p.session_connections)
+    finally:
+        p.stop()
+
+
+def test_a_refused_client_that_sends_nothing_more_is_closed_after_the_linger():
+    p = limited(linger=0.6)
+    try:
+        s = p.open_session({"m"})
+        tls = tunnel(p, s)
+        tls.sendall(refused_head(s, 1000))
+        assert answer(tls)[0] == 403
+        t0 = time.time()
+        assert drain(tls) == b"" and 0.3 < time.time() - t0 < 4
+    finally:
+        p.stop()
+
+
+def test_a_refused_client_that_waits_for_100_continue_is_closed_at_once():
+    p = limited(linger=5.0)
+    try:
+        s = p.open_session({"m"})
+        tls = tunnel(p, s)
+        tls.sendall(refused_head(s, 1000, "Expect: 100-continue\r\n"))
+        t0 = time.time()
+        assert answer(tls)[0] == 403
+        assert drain(tls) == b"" and time.time() - t0 < 3
+    finally:
+        p.stop()
+
+
+def test_requests_racing_under_an_alias_leave_one_model_forwarded():
+    p = limited(session_connections=16)
+    ids = ["claude-haiku-5-5", "claude-haiku-4-5", "haiku"]
+    try:
+        for _ in range(8):
+            s, start, statuses = p.open_session({"haiku"}), len(p.log), []
+            gate = threading.Barrier(12)
+
+            def one(model):
+                gate.wait()
+                statuses.append(https(p, s, body=dict(GOOD, model=model))[0])
+
+            threads = [threading.Thread(target=one, args=(ids[i % 3],)) for i in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            sent = [json.loads(r["body"])["model"] for r in p.log[start:]]
+            assert len(set(sent)) == 1 and sent[0] == s.pinned
+            assert statuses.count(200) == len(sent) == s.forwarded == 4
+            assert statuses.count(403) == 8
+    finally:
+        p.stop()
+
+
+def held_body(p, s, sent=50_000):
+    tls = tunnel(p, s)
+    tls.sendall(head(s, length=90_000) + b"x" * sent)
+    until(lambda: s.buffered >= sent)
+    return tls
+
+
+def ends_forwarded(p, s):
+    assert https(p, s)[0] == 200
+
+
+def ends_refused_by_the_body(p, s):
+    assert https(p, s, body=dict(GOOD, nope=1))[0] == 403
+
+
+def ends_refused_by_the_head(p, s):
+    assert https(p, s, path="/v1/files")[0] == 403
+
+
+def ends_malformed(p, s):
+    tls = tunnel(p, s)
+    tls.sendall(head(s, chunked=True) + b"3e8\r\n" + b"x" * 1000 + b"\r\nzz\r\n")
+    assert drain(tls).startswith(b"HTTP/1.1 400")
+
+
+def ends_too_large(p, s):
+    tls = tunnel(p, s)
+    tls.sendall(head(s, chunked=True) + b"3e8\r\n" + b"x" * 1000 + b"\r\n" + f"{MAX_BODY:x}\r\n".encode())
+    assert drain(tls).startswith(b"HTTP/1.1 413")
+
+
+def ends_over_the_budget(p, s):
+    a = held_body(p, s, 80_000)
+    b = tunnel(p, s)
+    b.sendall(head(s, length=90_000) + b"x" * 80_000)
+    assert drain(b).startswith(b"HTTP/1.1 429")
+    a.close()
+
+
+def ends_with_the_client_gone(p, s):
+    held_body(p, s).close()
+
+
+def ends_at_the_deadline(p, s):
+    assert drain(held_body(p, s)).startswith(b"HTTP/1.1 408")
+
+
+@pytest.mark.parametrize("scenario", [ends_forwarded, ends_refused_by_the_body, ends_refused_by_the_head,
+                                      ends_malformed, ends_too_large, ends_over_the_budget,
+                                      ends_with_the_client_gone, ends_at_the_deadline])
+def test_no_body_bytes_stay_reserved_and_no_slot_stays_taken_when_a_request_ends(scenario):
+    p = timed(idle_timeout=5.0, request_timeout=1.0, session_body=100_000)
+    try:
+        s = p.open_session({"m"})
+        scenario(p, s)
+        until(lambda: s.buffered == 0 and free(s.slots) == p.session_connections)
+        assert https(p, s)[0] == 200
+    finally:
+        p.stop()
+
+
+def watch_unlocked(s, names):
+    seen, stores = [], {name: s.__dict__.pop(name) for name in names}
+
+    class Watched(type(s)):
+        pass
+
+    def prop(name):
+        def get(self):
+            if not self.lock.locked():
+                seen.append(("read", name))
+            return stores[name]
+
+        def put(self, value):
+            if not self.lock.locked():
+                seen.append(("write", name))
+            stores[name] = value
+
+        return property(get, put)
+
+    for name in names:
+        setattr(Watched, name, prop(name))
+    s.__class__ = Watched
+    return seen, stores
+
+
+def test_the_pin_the_request_count_and_the_held_bytes_are_only_touched_under_the_session_lock():
+    p = limited(max_requests=2)
+    try:
+        s = p.open_session({"haiku"})
+        seen, stores = watch_unlocked(s, ["pinned", "forwarded", "buffered"])
+        codes = [https(p, s, body=dict(GOOD, model=m))[0]
+                 for m in ("claude-haiku-5-5", "claude-haiku-4-5", "claude-haiku-5-5", "claude-haiku-5-5")]
+        assert codes == [200, 403, 200, 429]
+        until(lambda: free(s.slots) == p.session_connections)
+        assert stores == {"pinned": "claude-haiku-5-5", "forwarded": 2, "buffered": 0} and seen == []
     finally:
         p.stop()

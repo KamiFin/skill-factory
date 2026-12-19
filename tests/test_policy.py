@@ -467,3 +467,65 @@ def test_a_type_that_is_not_a_string_is_refused_with_a_reason(body):
 def test_context_management_edits_must_be_a_list(edits):
     ok, reason = check(dict(OK_BODY, context_management={"edits": edits}))
     assert not ok and "edits" in reason
+
+
+def edit(**kw):
+    return dict(OK_BODY, context_management={"edits": [{"type": "clear_tool_uses_20250919", **kw}]})
+
+
+BIG = "x" * 5000
+
+
+@pytest.mark.parametrize("body", [
+    edit(trigger={"type": "input_tokens", "value": 30000}, keep={"type": "tool_uses", "value": 3},
+         clear_at_least={"type": "input_tokens", "value": 5000}, exclude_tools=["Read", "Grep"],
+         clear_tool_inputs=True),
+    edit(clear_tool_inputs=["Bash"], exclude_tools=[]),
+    edit(keep="all"),
+    dict(OK_BODY, context_management={"edits": [{"type": "clear_thinking_20251015",
+                                                 "keep": {"type": "thinking_turns", "value": 2}}]}),
+    dict(OK_BODY, tool_choice={"type": "tool", "name": "Read", "disable_parallel_tool_use": True}),
+    dict(OK_BODY, diagnostics={"previous_message_id": None}),
+    dict(OK_BODY, metadata={"user_id": "u" * 1024}),
+    dict(OK_BODY, metadata={}, output_config={}, diagnostics={}),
+])
+def test_the_small_fields_accept_the_shapes_an_honest_client_sends(body):
+    assert check(body) == (True, "")
+
+
+@pytest.mark.parametrize("body,needle", [
+    (edit(trigger={"x": [{"y": BIG}]}), "trigger"),
+    (edit(trigger={"type": "input_tokens", "value": "9"}), "trigger value"),
+    (edit(trigger={"type": "input_tokens", "value": True}), "trigger value"),
+    (edit(trigger={"type": "input_tokens", "value": -1}), "trigger value"),
+    (edit(trigger={"type": "input_tokens", "value": 10**10}), "trigger value"),
+    (edit(trigger={"type": BIG, "value": 1}), "trigger type"),
+    (edit(trigger={"value": 1}), "trigger type"),
+    (edit(trigger=5), "trigger"),
+    (edit(trigger=None), "trigger"),
+    (edit(keep=BIG), "keep"),
+    (edit(keep=["all"]), "keep"),
+    (edit(clear_at_least={"type": "input_tokens", "value": 1, "more": 1}), "clear_at_least"),
+    (edit(exclude_tools={"a": 1}), "exclude_tools"),
+    (edit(exclude_tools="Read"), "exclude_tools"),
+    (edit(exclude_tools=["Read", 5]), "exclude_tools"),
+    (edit(exclude_tools=[BIG]), "exclude_tools"),
+    (edit(exclude_tools=["t"] * 257), "exclude_tools"),
+    (edit(clear_tool_inputs="yes"), "clear_tool_inputs"),
+    (edit(clear_tool_inputs=1), "clear_tool_inputs"),
+    (edit(clear_tool_inputs=[["Bash"]]), "clear_tool_inputs"),
+    (dict(OK_BODY, metadata={"user_id": "u" * 1025}), "user_id"),
+    (dict(OK_BODY, metadata={"user_id": {"a": BIG}}), "user_id"),
+    (dict(OK_BODY, metadata={"user_id": None}), "user_id"),
+    (dict(OK_BODY, output_config={"effort": BIG}), "effort"),
+    (dict(OK_BODY, output_config={"effort": ["low"]}), "effort"),
+    (with_msgs({"role": "user", "content": "x", "output_config": {"effort": {"a": BIG}}}), "effort"),
+    (dict(OK_BODY, diagnostics={"previous_message_id": BIG}), "previous_message_id"),
+    (dict(OK_BODY, diagnostics={"previous_message_id": [BIG]}), "previous_message_id"),
+    (dict(OK_BODY, tool_choice={"type": "tool", "name": BIG}), "tool_choice name"),
+    (dict(OK_BODY, tool_choice={"type": "tool", "name": {"a": 1}}), "tool_choice name"),
+    (dict(OK_BODY, tool_choice={"type": "auto", "disable_parallel_tool_use": "no"}), "disable_parallel"),
+])
+def test_the_small_fields_refuse_values_of_the_wrong_shape_or_size(body, needle):
+    ok, reason = check(body)
+    assert not ok and needle in reason

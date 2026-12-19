@@ -11,6 +11,9 @@ ENDPOINTS = {("POST", "/v1/messages")}
 QUERIES = frozenset({"beta=true"})
 MAX_OUTPUT_TOKENS = 128000
 MAX_FAMILY_VALUE = 1024
+MAX_USER_ID = 1024
+MAX_NAMES = 256
+MAX_AMOUNT = 10**9
 
 ALLOWED_BETAS = frozenset({
     "advanced-tool-use-2025-11-20", "cache-diagnosis-2026-04-07", "claude-code-20250219",
@@ -79,6 +82,47 @@ def _keys(obj, allowed, where):
             raise Denied(f"unknown key {k!r} in {where}")
 
 
+def _short(value, where, limit=MAX_SHORT):
+    if not (isinstance(value, str) and len(value) <= limit):
+        raise Denied(f"{where} must be a string of at most {limit} characters")
+
+
+def _names(value, where):
+    if not isinstance(value, list) or len(value) > MAX_NAMES:
+        raise Denied(f"{where} must be a list of at most {MAX_NAMES} names")
+    for v in value:
+        _short(v, f"{where} entry")
+
+
+def _amount(value, where):
+    if isinstance(value, str):
+        return _short(value, where)
+    _keys(value, {"type", "value"}, where)
+    _short(value.get("type"), f"{where} type")
+    n = value.get("value", 0)
+    if type(n) is not int or not 0 <= n <= MAX_AMOUNT:
+        raise Denied(f"{where} value must be an integer from 0 to {MAX_AMOUNT}")
+
+
+def _effort(oc, where):
+    _keys(oc, {"effort"}, where)
+    if "effort" in oc:
+        _short(oc["effort"], f"{where} effort")
+
+
+def _edit(e):
+    _keys(e, EDIT_KEYS, "context_management edit")
+    if not _among(e.get("type"), EDIT_TYPES):
+        raise Denied(f"context_management edit type {e.get('type')!r} not allowed")
+    for k in ("keep", "trigger", "clear_at_least"):
+        if k in e:
+            _amount(e[k], f"context_management edit {k}")
+    if "exclude_tools" in e:
+        _names(e["exclude_tools"], "context_management edit exclude_tools")
+    if "clear_tool_inputs" in e and type(e["clear_tool_inputs"]) is not bool:
+        _names(e["clear_tool_inputs"], "context_management edit clear_tool_inputs")
+
+
 def _cache(cc, where):
     _keys(cc, CACHE_KEYS, f"{where}.cache_control")
     if cc.get("type") != "ephemeral":
@@ -145,7 +189,7 @@ def _messages(msgs):
         if m.get("role") not in ("user", "assistant", "system"):
             raise Denied(f"message {i} role not allowed")
         if "output_config" in m:
-            _keys(m["output_config"], {"effort"}, f"message {i} output_config")
+            _effort(m["output_config"], f"message {i} output_config")
         _content(m.get("content"), f"messages[{i}]", 1)
 
 
@@ -177,8 +221,14 @@ def _small(body):
         _keys(tc, TOOL_CHOICE_KEYS, "tool_choice")
         if not _among(tc.get("type"), TOOL_CHOICE_TYPES):
             raise Denied(f"tool_choice type {tc.get('type')!r} not allowed")
+        if "name" in tc:
+            _short(tc["name"], "tool_choice name")
+        if type(tc.get("disable_parallel_tool_use", False)) is not bool:
+            raise Denied("tool_choice disable_parallel_tool_use must be true or false")
     if "metadata" in body:
         _keys(body["metadata"], {"user_id"}, "metadata")
+        if "user_id" in body["metadata"]:
+            _short(body["metadata"]["user_id"], "metadata user_id", MAX_USER_ID)
     if "thinking" in body:
         th = body["thinking"]
         _keys(th, THINKING_KEYS, "thinking")
@@ -191,18 +241,18 @@ def _small(body):
         if "display" in th and not (isinstance(th["display"], str) and len(th["display"]) <= MAX_SHORT):
             raise Denied("thinking display must be a short string")
     if "output_config" in body:
-        _keys(body["output_config"], {"effort"}, "output_config")
+        _effort(body["output_config"], "output_config")
     if "diagnostics" in body:
         _keys(body["diagnostics"], {"previous_message_id"}, "diagnostics")
+        if body["diagnostics"].get("previous_message_id") is not None:
+            _short(body["diagnostics"]["previous_message_id"], "diagnostics previous_message_id")
     if "context_management" in body:
         cm = body["context_management"]
         _keys(cm, {"edits"}, "context_management")
         if not isinstance(cm.get("edits", []), list):
             raise Denied("context_management edits must be a list")
         for e in cm.get("edits", []):
-            _keys(e, EDIT_KEYS, "context_management edit")
-            if not _among(e.get("type"), EDIT_TYPES):
-                raise Denied(f"context_management edit type {e.get('type')!r} not allowed")
+            _edit(e)
 
 
 def check_body(data):

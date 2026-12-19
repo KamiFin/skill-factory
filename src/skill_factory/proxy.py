@@ -108,6 +108,23 @@ class Reader:
         out, self._pos = self._buf[self._pos:end], end
         return out
 
+    def discard(self, n, sock, seconds):
+        n -= len(self._buf) - self._pos
+        self._buf, self._pos = b"", 0
+        end = time.monotonic() + seconds
+        try:
+            while n > 0:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                sock.settimeout(left)
+                chunk = self._recv(min(n, PIECE))
+                if not chunk:
+                    return
+                n -= len(chunk)
+        except OSError:
+            return
+
 
 def parse_connect(head: bytes):
     line = head.split(b"\r\n", 1)[0].decode("latin-1")
@@ -161,8 +178,9 @@ class Session:
 class PolicyProxy:
     def __init__(self, upstream=None, credentials=None, endpoints=ENDPOINTS, max_connections=128,
                  idle_timeout=120.0, upstream_timeout=300.0, max_requests=500, session_connections=16,
-                 request_timeout=60.0, max_denials=500, session_body=4 * MAX_BODY):
+                 request_timeout=60.0, max_denials=500, session_body=4 * MAX_BODY, linger=2.0):
         self.max_requests = max_requests
+        self.linger = linger
         self.max_denials = max_denials
         self.session_body = session_body
         self.request_timeout = request_timeout
@@ -402,6 +420,15 @@ class PolicyProxy:
             return "foreign credential: the request does not carry this run's token"
         return check_head(method, path, headers, self.endpoints)[1]
 
+    def _unsent(self, headers):
+        if headers.get("expect", "").lower() == "100-continue":
+            return 0
+        try:
+            n = self._declared(headers)
+        except (ValueError, BodyTooLarge):
+            return 0
+        return MAX_BODY if n is None else n
+
     def _send(self, tls, data, left):
         view = memoryview(data)
         while view:
@@ -438,6 +465,7 @@ class PolicyProxy:
                 tls.settimeout(self.idle_timeout)
                 deny(early, method, path, "api.anthropic.com:443")
                 self._reply(tls, 403, early)
+                r.discard(self._unsent(headers), tls, self.linger)
                 return
             self._declared(headers)
             if headers.get("expect", "").lower() == "100-continue":
@@ -448,6 +476,7 @@ class PolicyProxy:
             reason = "too much unfinished request data for this run"
             deny(reason, method, path)
             self._reply(tls, 429, reason)
+            r.discard(MAX_BODY, tls, self.linger)
             return
         except HeadTooLarge:
             deny("request header too large")
