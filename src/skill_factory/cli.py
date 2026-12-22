@@ -36,6 +36,20 @@ def _warn_stale_prices(adapter):
               "off until src/skill_factory/prices.json is updated", file=sys.stderr)
 
 
+def _usd(value):
+    text = f"{value:.2f}"
+    return text if float(text) == value else f"{value:.6g}"
+
+
+def _budget_line(adapter, max_usd, max_run_usd, workers):
+    head = f"budget {_usd(max_usd)} USD (--max-usd)"
+    if not getattr(adapter, "sandboxed", False):
+        return f"{head}, going by the cost the agent reports"
+    if max_run_usd is not None:
+        return f"{head}, at most {_usd(max_run_usd)} per run (--max-run-usd)"
+    return f"{head}, split over {workers} worker{'s' if workers != 1 else ''}"
+
+
 def main(argv=None, adapter=None) -> int:
     ap = argparse.ArgumentParser(prog="skillfactory")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -51,6 +65,9 @@ def main(argv=None, adapter=None) -> int:
     r.add_argument("--max-run-usd", type=float, default=None,
                    help="host-metered budget for each sandboxed run; defaults to the remaining budget divided by "
                         "the workers")
+    r.add_argument("--max-body-kb", type=int, default=512,
+                   help="largest request body in KiB the host proxy forwards for a sandboxed run; a larger one gets "
+                        "a 413")
     r.add_argument("--model")
     r.add_argument("--effort")
     r.add_argument("--timeout", type=int)
@@ -101,6 +118,9 @@ def main(argv=None, adapter=None) -> int:
             print(f"error: --{flag.replace('_', '-')} must be a finite number above zero, got {value}",
                   file=sys.stderr)
             return 1
+    if getattr(args, "max_body_kb", 1) <= 0:
+        print(f"error: --max-body-kb must be a whole number above zero, got {args.max_body_kb}", file=sys.stderr)
+        return 1
 
     if args.cmd == "arena":
         from .arena import list_attacks, run_arena
@@ -221,11 +241,12 @@ def main(argv=None, adapter=None) -> int:
     overrides = {"model": args.model, "effort": args.effort, "timeout": args.timeout,
                  "extra_args": ["--strict-mcp-config"] if args.lean else []}
     try:
-        adapter = adapter or ClaudeCodeAdapter()
+        adapter = adapter or ClaudeCodeAdapter(max_body=args.max_body_kb * 1024)
     except SandboxError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     _warn_stale_prices(adapter)
+    print(_budget_line(adapter, args.max_usd, args.max_run_usd, args.workers), file=sys.stderr)
     try:
         results = run_suite(
             suite, adapter, args.home, arms=_csv(args.arms), cases=_csv(args.cases),

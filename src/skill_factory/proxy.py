@@ -19,7 +19,7 @@ from pathlib import Path
 from . import certs, sandbox
 from .fsutil import write_private
 from .metering import Meter, load_prices
-from .policy import ENDPOINTS, MAX_BODY, check_head, check_request, forward_headers, request_meta
+from .policy import ENDPOINTS, MAX_BODY, body_too_large, check_head, check_request, forward_headers, request_meta
 
 TARGET = ("api.anthropic.com", 443)
 MAX_HEADER = 8192
@@ -247,15 +247,16 @@ def _cut(sock):
 class PolicyProxy:
     def __init__(self, upstream=None, credentials=None, endpoints=ENDPOINTS, max_connections=128,
                  idle_timeout=120.0, upstream_timeout=300.0, max_requests=500, session_connections=16,
-                 request_timeout=60.0, max_denials=500, session_body=4 * MAX_BODY, linger=2.0, prices=None,
-                 flight=2, flight_wait=None):
+                 request_timeout=60.0, max_denials=500, session_body=None, linger=2.0, prices=None,
+                 flight=2, flight_wait=None, max_body=MAX_BODY):
+        self.max_body = max_body
         self.max_requests = max_requests
         self.prices = load_prices() if prices is None else prices
         self.flight = flight
         self.flight_wait = request_timeout if flight_wait is None else flight_wait
         self.linger = linger
         self.max_denials = max_denials
-        self.session_body = session_body
+        self.session_body = 4 * max_body if session_body is None else session_body
         self.request_timeout = request_timeout
         self.session_connections = session_connections
         self._upstream = upstream or self._default_upstream
@@ -418,7 +419,7 @@ class PolicyProxy:
             lines.append(line)
 
     @staticmethod
-    def _declared(headers):
+    def _declared(headers, limit=MAX_BODY):
         if "chunked" in headers.get("transfer-encoding", "").lower():
             return None
         raw = headers.get("content-length")
@@ -427,16 +428,16 @@ class PolicyProxy:
         if not (raw.isascii() and raw.isdigit() and len(raw) <= 20):
             raise ValueError("content-length is not a plain number")
         n = int(raw)
-        if n > MAX_BODY:
+        if n > limit:
             raise BodyTooLarge()
         return n
 
     @staticmethod
-    def _read_body(r, headers, reserve=None):
+    def _read_body(r, headers, reserve=None, limit=MAX_BODY):
         out = bytearray()
 
         def take(n):
-            if len(out) + n > MAX_BODY:
+            if len(out) + n > limit:
                 raise BodyTooLarge()
             while n:
                 piece = r.piece(min(n, PIECE))
@@ -469,7 +470,7 @@ class PolicyProxy:
                 if r.line(2) != b"\r\n":
                     raise ValueError("chunk not followed by CRLF")
             raise ValueError("too many chunks")
-        take(PolicyProxy._declared(headers))
+        take(PolicyProxy._declared(headers, limit))
         return bytes(out)
 
     def _serve_tls(self, tls, s):
@@ -502,10 +503,10 @@ class PolicyProxy:
         if headers.get("expect", "").lower() == "100-continue":
             return 0
         try:
-            n = self._declared(headers)
+            n = self._declared(headers, self.max_body)
         except (ValueError, BodyTooLarge):
             return 0
-        return MAX_BODY if n is None else n
+        return self.max_body if n is None else n
 
     def _send(self, tls, data, left):
         view = memoryview(data)
@@ -545,24 +546,27 @@ class PolicyProxy:
                 self._reply(tls, 403, early)
                 r.discard(self._unsent(headers), tls, self.linger)
                 return
-            self._declared(headers)
+            self._declared(headers, self.max_body)
             if headers.get("expect", "").lower() == "100-continue":
                 tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
-            body = self._read_body(r, headers, reserve)
+            body = self._read_body(r, headers, reserve, self.max_body)
         except SessionBodyLimit:
             tls.settimeout(self.idle_timeout)
             reason = "too much unfinished request data for this run"
             deny(reason, method, path)
             self._reply(tls, 429, reason)
-            r.discard(MAX_BODY, tls, self.linger)
+            r.discard(self.max_body, tls, self.linger)
             return
         except HeadTooLarge:
             deny("request header too large")
             self._reply(tls, 431, "request header too large")
             return
         except BodyTooLarge:
-            deny("request body too large", method, path)
-            self._reply(tls, 413, "request body too large")
+            reason = body_too_large(self.max_body)
+            deny(reason, method, path)
+            tls.settimeout(self.idle_timeout)
+            self._reply(tls, 413, reason)
+            r.discard(4 * self.max_body, tls, self.linger)
             return
         except TimeoutError:
             if r.seen:
@@ -582,7 +586,8 @@ class PolicyProxy:
             self._reply(tls, status, reason)
 
         fwd = forward_headers(pairs)[2]
-        ok, reason = check_request(method, path, headers, body, self.endpoints, models=s.models)
+        ok, reason = check_request(method, path, headers, body, self.endpoints, models=s.models,
+                                   max_body=self.max_body)
         if not ok:
             return refuse(reason)
         token, expires, _ = self._credentials()

@@ -549,7 +549,7 @@ def test_a_body_dripped_past_the_deadline_is_cut_off_and_the_slot_comes_back():
 
 
 def test_a_declared_body_that_stalls_is_cut_off_at_the_deadline():
-    p = timed(idle_timeout=10.0, request_timeout=1.0)
+    p = timed(idle_timeout=10.0, request_timeout=1.0, max_body=1 << 20)
     try:
         s = p.open_session({"m"})
         tls = tunnel(p, s)
@@ -611,6 +611,44 @@ def test_an_open_tunnel_with_no_request_waits_for_the_idle_timeout_not_the_deadl
         assert drain(tls).startswith(b"HTTP/1.1 200") and len(p.log) == 1 and not s.denials
     finally:
         p.stop()
+
+
+def body_of(n):
+    base = json.dumps(dict(GOOD, messages=[{"role": "user", "content": ""}])).encode()
+    data = json.dumps(dict(GOOD, messages=[{"role": "user", "content": "x" * (n - len(base))}])).encode()
+    assert len(data) == n
+    return data
+
+
+def test_the_default_cap_forwards_a_512_kib_body_and_refuses_one_byte_more_naming_the_cap_and_the_flag(px):
+    assert https(px, px.new(), raw=body_of(512 * 1024))[0] == 200 and len(px.log) == 1
+    status, _, rest = https(px, px.new(), headers={"Content-Length": str(512 * 1024 + 1)})
+    assert status == 413 and b"512 KiB" in rest and b"--max-body-kb" in rest and len(px.log) == 1
+
+
+def test_a_chunked_body_past_the_default_cap_is_refused_naming_the_cap(px):
+    s = px.new()
+    tls = tunnel(px, s)
+    tls.sendall(head(s, chunked=True) + b"3e8\r\n" + b"x" * 1000 + b"\r\n" + f"{512 * 1024 - 999:x}\r\n".encode())
+    out = drain(tls)
+    assert out.startswith(b"HTTP/1.1 413") and b"512 KiB" in out and px.log == []
+
+
+def test_a_proxy_built_with_a_larger_cap_forwards_a_body_over_the_default_one():
+    p = limited(max_body=1024 * 1024)
+    try:
+        s = p.open_session({"m"})
+        assert https(p, s, raw=body_of(512 * 1024 + 1))[0] == 200 and len(p.log) == 1
+        status, _, rest = https(p, s, headers={"Content-Length": str(1024 * 1024 + 1)})
+        assert status == 413 and b"1024 KiB" in rest and len(p.log) == 1
+    finally:
+        p.stop()
+
+
+@pytest.mark.parametrize("over", [1, 512 * 1024, 3 * 512 * 1024])
+def test_a_client_that_sends_a_whole_body_over_the_cap_still_reads_the_413(px, over):
+    status, _, rest = https(px, px.new(), raw=b"x" * (512 * 1024 + over))
+    assert status == 413 and b"--max-body-kb" in rest and px.log == []
 
 
 def test_a_declared_length_over_the_limit_gets_a_413_over_the_wire(px):
@@ -869,12 +907,12 @@ def refused_head(s, length, extra=""):
 
 
 def test_a_refused_client_can_finish_sending_its_body_and_still_read_the_answer():
-    p = limited(linger=5.0)
+    n = 4 * 1024 * 1024
+    p = limited(linger=5.0, max_body=n)
     try:
         s = p.open_session({"m"})
         tls = tunnel(p, s)
         tls.settimeout(10)
-        n = 4 * 1024 * 1024
         t0 = time.time()
         tls.sendall(refused_head(s, n) + b"x" * n)
         status, _, rest = answer(tls)

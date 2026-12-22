@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -121,3 +122,43 @@ def test_a_spend_limit_that_is_not_a_finite_number_above_zero_is_a_usage_error(t
     code = main([cmd, target, *home, f"{flag}={value}"], adapter=StubAdapter(stub))
     assert code == 1 and flag in capsys.readouterr().err
     assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "abc"])
+def test_a_body_cap_that_is_not_a_whole_number_above_zero_is_a_usage_error(tmp_path, capsys, value):
+    with pytest.raises(SystemExit) if value in ("1.5", "abc") else nullcontext():
+        code = main(["run", str(DEMO), "--home", str(tmp_path), f"--max-body-kb={value}"], adapter=StubAdapter(stub))
+        assert code == 1
+    assert "--max-body-kb" in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+
+
+def test_the_body_cap_flag_reaches_the_adapter_in_bytes_and_defaults_to_512_kib(tmp_path, monkeypatch):
+    from skill_factory import cli
+    made = []
+    monkeypatch.setattr(cli, "ClaudeCodeAdapter", lambda **kw: made.append(kw) or sandboxed_stub())
+    main(["run", str(DEMO), "--home", str(tmp_path / "a"), "--model", "m", "--max-body-kb", "2048"])
+    main(["run", str(DEMO), "--home", str(tmp_path / "b"), "--model", "m"])
+    assert made == [{"max_body": 2048 * 1024}, {"max_body": 512 * 1024}]
+
+
+def budget_lines(capsys):
+    return [line for line in capsys.readouterr().err.splitlines() if line.startswith("budget ")]
+
+
+@pytest.mark.parametrize("flags,line", [
+    (["--max-usd", "5", "--max-run-usd", "1.25"], "budget 5.00 USD (--max-usd), at most 1.25 per run (--max-run-usd)"),
+    (["--max-usd", "5", "--workers", "4"], "budget 5.00 USD (--max-usd), split over 4 workers"),
+    (["--max-usd", "0.5"], "budget 0.50 USD (--max-usd), split over 1 worker"),
+    (["--max-usd", "0.001", "--max-run-usd", "0.0005"],
+     "budget 0.001 USD (--max-usd), at most 0.0005 per run (--max-run-usd)"),
+])
+def test_a_sandboxed_run_states_its_dollar_cap_before_the_first_run(tmp_path, capsys, flags, line):
+    main(["run", str(DEMO), "--home", str(tmp_path), "--model", "m", *flags], adapter=sandboxed_stub())
+    err = capsys.readouterr().err.splitlines()
+    assert line in err and err.index(line) < min(i for i, x in enumerate(err) if x.startswith("  "))
+
+
+def test_an_unsandboxed_run_states_that_its_cap_goes_by_reported_cost(tmp_path, capsys):
+    main(["run", str(DEMO), "--home", str(tmp_path), "--max-usd", "1"], adapter=StubAdapter(stub))
+    assert budget_lines(capsys) == ["budget 1.00 USD (--max-usd), going by the cost the agent reports"]

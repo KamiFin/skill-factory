@@ -3,7 +3,7 @@ import threading
 import pytest
 
 from skill_factory.adapters import RunResult, StubAdapter
-from skill_factory.runner import RunnerError, arm_sha, install_arm, run_suite
+from skill_factory.runner import RunnerError, _Allocator, arm_sha, install_arm, run_suite
 from skill_factory.schema import Arm, parse_suite
 
 SKILL = ".claude/skills/notes/SKILL.md"
@@ -327,7 +327,20 @@ def test_a_sandboxed_adapter_needs_a_model_before_anything_runs(base, suite_dir,
         run_suite(make_suite(base, suite_dir), adapter, tmp_path / "home", arms=["none"], run_id="r1")
     assert calls == []
     run_suite(make_suite(base, suite_dir), adapter, tmp_path / "home", arms=["none"], run_id="r2",
-              overrides={"model": "m"})
+              overrides={"model": "m"}, max_usd=1.0)
+    assert calls
+
+
+def test_a_sandboxed_adapter_needs_a_dollar_cap_and_an_unsandboxed_one_does_not(base, suite_dir, tmp_path):
+    calls = []
+    adapter = StubAdapter(lambda *a: calls.append(a) or {})
+    adapter.sandboxed = True
+    with pytest.raises(ValueError, match="sandboxed run needs a dollar cap"):
+        run_suite(make_suite(base, suite_dir), adapter, tmp_path / "home", arms=["none"], run_id="r1",
+                  overrides={"model": "m"})
+    assert calls == [] and not (tmp_path / "home" / "results" / "r1").exists()
+    adapter.sandboxed = False
+    run_suite(make_suite(base, suite_dir), adapter, tmp_path / "home", arms=["none"], run_id="r2")
     assert calls
 
 
@@ -412,6 +425,82 @@ def test_a_run_that_spends_its_whole_allocation_leaves_nothing_for_the_next(base
     res = metered_run(base, suite_dir, tmp_path, a, workers=1, max_usd=1.0)
     assert a.budgets == [1.0]
     assert sorted(r["status"] for r in res["runs"]) == ["ok", "skipped"] and res["partial"] is True
+
+
+def test_a_leftover_below_the_mean_run_cost_starts_no_run_and_is_reported_as_not_run(base, suite_dir, tmp_path):
+    from skill_factory.report import summary_text
+    a = Metered(1.0, lambda n, b: min(0.45, b))
+    res = metered_run(base, suite_dir, tmp_path, a, runs=2, workers=1, max_usd=1.0)
+    assert a.budgets == [1.0, 0.55]
+    assert [r["status"] for r in res["runs"]].count("skipped") == 2 and res["partial"] is True
+    assert res["spent_usd"] == pytest.approx(0.9)
+    assert "2 runs not executed" in summary_text(res)
+
+
+def test_the_first_runs_always_start_and_a_leftover_below_the_mean_does_not():
+    gate = _Allocator(1.0, 0.0, 1, None)
+    assert gate.admit() == (True, 1.0)
+    gate.release(1.0, None, 0.9)
+    assert gate.admit() == (False, None)
+
+
+def test_a_small_explicit_max_run_usd_still_starts_every_run_the_budget_covers():
+    gate = _Allocator(1.0, 0.0, 1, 0.1)
+    for _ in range(10):
+        admitted, grant = gate.admit()
+        assert admitted and grant == pytest.approx(0.1)
+        gate.release(grant, None, grant)
+    assert gate.admit()[0] is False
+
+
+def test_a_share_split_over_more_workers_than_are_running_is_raised_to_the_mean_cost():
+    gate = _Allocator(1.0, 0.0, 4, None)
+    grants = [gate.admit()[1] for _ in range(4)]
+    for g in grants:
+        gate.release(g, None, 0.15)
+    assert gate.admit() == (True, pytest.approx(0.15))
+
+
+@pytest.mark.parametrize("max_usd,share,runs", [(0.6, 0.2, 3), (0.3, 0.1, 3), (2.0, 0.4, 5), (0.7, 0.1, 7)])
+def test_a_budget_that_pays_for_a_whole_number_of_runs_starts_all_of_them(max_usd, share, runs):
+    gate = _Allocator(max_usd, 0.0, 1, share)
+    started = 0
+    while True:
+        admitted, budget = gate.admit()
+        if not admitted:
+            break
+        started += 1
+        gate.release(budget, None, None)
+    assert started == runs
+
+
+def test_a_grant_below_the_floor_waits_for_a_release_while_other_grants_are_out():
+    gate = _Allocator(1.0, 0.0, 2, None)
+    first, second = gate.admit()[1], gate.admit()[1]
+    gate.release(first, None, 0.45)
+    got = []
+    waiter = threading.Thread(target=lambda: got.append(gate.admit()))
+    waiter.start()
+    waiter.join(0.3)
+    assert got == []
+    gate.release(second, None, 0.1)
+    waiter.join(5)
+    assert got == [(True, pytest.approx(0.275))]
+
+
+@pytest.mark.parametrize("workers", [1, 2, 3])
+def test_the_total_granted_never_exceeds_max_usd_whatever_the_runs_cost(base, suite_dir, tmp_path, workers):
+    import random
+    rng, lock = random.Random(workers), threading.Lock()
+
+    def host(n, budget):
+        with lock:
+            return budget * rng.random()
+
+    a = Metered(2.0, host)
+    res = metered_run(base, suite_dir, tmp_path, a, runs=6, workers=workers, max_usd=2.0)
+    assert all(r["status"] in ("ok", "skipped") for r in res["runs"]) and a.budgets
+    assert res["spent_usd"] <= 2.0
 
 
 def no_host_cost(n, budget):

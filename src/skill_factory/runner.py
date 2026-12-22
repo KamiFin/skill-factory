@@ -300,20 +300,26 @@ class _ReportedGate:
             self.cond.notify_all()
 
 
+FLOOR_SLACK = 1 - 1e-9
+
+
 class _Allocator:
     def __init__(self, max_usd, spent, workers, max_run_usd):
         self.max_usd, self.spent, self.workers, self.max_run_usd = max_usd, spent, max(1, workers), max_run_usd
+        self.first_share = max_run_usd if max_run_usd is not None else (max_usd - spent) / self.workers
         self.cond = threading.Condition()
         self.grants = []
+        self.released, self.charged = 0, 0.0
 
     def admit(self):
         with self.cond:
             while True:
+                floor = min(self.first_share, self.charged / self.released) if self.released else 0.0
                 share = self.max_run_usd
                 if share is None:
-                    share = (self.max_usd - self.spent) / self.workers
+                    share = max((self.max_usd - self.spent) / self.workers, floor)
                 grant = min(share, self.max_usd - self.spent - sum(self.grants))
-                if grant > 0:
+                if grant > 0 and grant >= floor * FLOOR_SLACK:
                     self.grants.append(grant)
                     return True, grant
                 if not self.grants:
@@ -323,7 +329,10 @@ class _Allocator:
     def release(self, budget, cost, host):
         with self.cond:
             self.grants.remove(budget)
-            self.spent += budget if host is None else host
+            charge = budget if host is None else host
+            self.spent += charge
+            self.released += 1
+            self.charged += charge
             self.cond.notify_all()
 
 
@@ -344,6 +353,8 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
     if adapter.sandboxed and not _settings(suite, overrides, None).model:
         raise RunnerError("a sandboxed run needs a model, because the proxy only forwards requests for the run's "
                           "own model: set defaults.model in the suite or pass --model")
+    if adapter.sandboxed and max_usd is None:
+        raise ValueError("a sandboxed run needs a dollar cap: pass max_usd, which the host proxy enforces")
     out_dir = home / "results" / run_id
     work_root = home / "work" / run_id
     private_dir(out_dir / "transcripts")
@@ -355,7 +366,7 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
     prompt_fn = _load_ref(suite.prompt, suite.base_dir) if suite.prompt else None
 
     env_live, env_report = _environment(suite)
-    metered = bool(adapter.sandboxed) and max_usd is not None
+    metered = bool(adapter.sandboxed)
     spent = 0.0
     pre = None
     if preflight if preflight is not None else adapter.real:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from . import realenv, sandbox
 from .fsutil import write_private
+from .policy import MAX_BODY
 from .proxy import PolicyProxy
 
 MAX_STDOUT = 256 * 1024 * 1024
@@ -168,7 +170,8 @@ class ClaudeCodeAdapter(Adapter):
     agent = "claude-code"
     real = True
 
-    def __init__(self, binary: str = "claude", sandbox_on: bool = True, scratch_root=None, proxy_factory=None):
+    def __init__(self, binary: str = "claude", sandbox_on: bool = True, scratch_root=None, proxy_factory=None,
+                 max_body=MAX_BODY):
         if sandbox_on and not sandbox.bwrap_available():
             raise sandbox.SandboxError("bwrap and socat are required; refusing to run claude unsandboxed")
         self.binary = binary
@@ -176,7 +179,7 @@ class ClaudeCodeAdapter(Adapter):
         self.scratch_root = scratch_root
         self._version = None
         self._proxy = None
-        self._proxy_factory = proxy_factory or PolicyProxy
+        self._proxy_factory = proxy_factory or functools.partial(PolicyProxy, max_body=max_body)
         self._proxy_lock = threading.Lock()
 
     def describe(self):

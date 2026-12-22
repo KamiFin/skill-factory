@@ -10,7 +10,7 @@ Plain JSON, written to `<home>/results/<run-id>/results.json`. Checked by `skill
 | run_id, suite, skill | str | ids and the target skill name |
 | started_at, finished_at | iso | whole invocation |
 | partial | bool | true if the cost cap stopped scheduling (some runs have status `skipped`) |
-| max_usd, spent_usd | float | cap and actual spend, preflight included. For a sandboxed adapter with a cap, spent_usd is the host's metered number (a run with no host number counts its whole allocation); otherwise it is the sum of the costs the agent reported |
+| max_usd, spent_usd | float | cap and actual spend, preflight included. `skillfactory run` prints the cap on stderr before the first run, and a sandboxed run always has one (`run_suite` raises ValueError without it). For a sandboxed adapter with a cap, spent_usd is the host's metered number (a run with no host number counts its whole allocation); otherwise it is the sum of the costs the agent reported |
 | max_run_usd | float or null | the `--max-run-usd` per-run allocation cap; null means each sandboxed run gets the remaining budget divided by the workers |
 | runs_per_case | int | k |
 | arms, cases | list[str] | selected, in declared order |

@@ -5,7 +5,7 @@ import re
 
 MODEL_TAIL = r"(?:-[a-z0-9]+)*"
 MAX_SHORT = 128
-MAX_BODY = 16 * 1024 * 1024
+MAX_BODY = 512 * 1024
 MAX_DEPTH = 6
 ENDPOINTS = {("POST", "/v1/messages")}
 QUERIES = frozenset({"beta=true"})
@@ -297,13 +297,17 @@ def check_head(method: str, path: str, headers: dict, endpoints=ENDPOINTS):
     return True, ""
 
 
+def body_too_large(max_body):
+    return f"request body too large: over the {max_body / 1024:g} KiB cap, raise it with --max-body-kb"
+
+
 def check_request(method: str, path: str, headers: dict, body: bytes, endpoints=ENDPOINTS, models=None,
-                  max_tokens=MAX_OUTPUT_TOKENS):
+                  max_tokens=MAX_OUTPUT_TOKENS, max_body=MAX_BODY):
     ok, reason = check_head(method, path, headers, endpoints)
     if not ok:
         return False, reason
-    if len(body) > MAX_BODY:
-        return False, "request body too large"
+    if len(body) > max_body:
+        return False, body_too_large(max_body)
     try:
         data = json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constants)
     except _DuplicateKey as e:

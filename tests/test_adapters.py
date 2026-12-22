@@ -307,3 +307,16 @@ def test_a_long_stderr_is_kept_only_up_to_its_limit(tmp_path, monkeypatch):
                                 sandbox_on=False)
     res = adapter.run("p", tmp_path, RunSettings(timeout=20))
     assert res.exit_code == 2 and "exit 2" in res.error
+
+
+def test_the_adapter_builds_its_proxy_with_the_body_cap_it_was_given():
+    adapter = ClaudeCodeAdapter(sandbox_on=False, max_body=2048)
+    try:
+        assert adapter.proxy.max_body == 2048
+    finally:
+        adapter.close()
+    adapter = ClaudeCodeAdapter(sandbox_on=False)
+    try:
+        assert adapter.proxy.max_body == 512 * 1024
+    finally:
+        adapter.close()
