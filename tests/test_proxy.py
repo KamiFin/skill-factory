@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import re
@@ -10,22 +11,34 @@ import time
 import pytest
 from cryptography import x509
 
+from skill_factory.metering import Usage, cost, load_prices, worst_case
 from skill_factory.policy import MAX_BODY
 from skill_factory.proxy import (MAX_CHUNKS, MAX_DENIALS, MAX_HEADER, PIECE, BodyTooLarge, PolicyProxy, Reader,
-                                 parse_connect)
+                                 Session, parse_connect)
 
 REAL = ("REAL-ACCESS-TOKEN", int((time.time() + 3600) * 1000), {"scopes": ["user:inference"], "subscriptionType": "max"})
 GOOD = {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
         "tools": [{"name": "Read", "input_schema": {"type": "object"}}]}
 
 
+PRICES = load_prices()
+STREAM = (b'event: message_start\ndata: {"type": "message_start", "message": {"usage": '
+          b'{"input_tokens": 1000, "output_tokens": 1}}}\n\n',
+          b'event: message_delta\ndata: {"type": "message_delta", "usage": {"output_tokens": 500}}\n\n',
+          b'event: message_stop\ndata: {"type": "message_stop"}\n\n')
+REAL_COST = cost(PRICES, "m", Usage(input=1000, output=500))
+WORST = worst_case(PRICES, "m", 1, len(json.dumps(GOOD).encode()), media=False)
+SSE = [("Content-Type", "text/event-stream"), ("Transfer-Encoding", "chunked"), ("X-Req", "1")]
+
+
 class FakeResp:
-    def __init__(self, status=200, chunks=(b"data: 1\n\n", b"data: 2\n\n", b"data: 3\n\n")):
+    def __init__(self, status=200, chunks=(b"data: 1\n\n", b"data: 2\n\n", b"data: 3\n\n"), headers=SSE):
         self.status, self.reason = status, "OK"
         self._chunks = list(chunks)
+        self.headers = headers
 
     def getheaders(self):
-        return [("Content-Type", "text/event-stream"), ("Transfer-Encoding", "chunked"), ("X-Req", "1")]
+        return self.headers
 
     def read1(self, n):
         return self._chunks.pop(0) if self._chunks else b""
@@ -34,6 +47,7 @@ class FakeResp:
 class FakeUp:
     def __init__(self, log, resp):
         self.log, self.resp = log, resp
+        self.closed = False
 
     def request(self, method, path, body=None, headers=None):
         self.log.append({"method": method, "path": path, "body": body, "headers": headers})
@@ -42,7 +56,7 @@ class FakeUp:
         return self.resp
 
     def close(self):
-        pass
+        self.closed = True
 
 
 @pytest.fixture
@@ -235,8 +249,8 @@ def test_forwarded_headers_come_only_from_the_allowlist(px):
                                          "anthropic-beta": "oauth-2025-04-20"})
     assert status == 200
     sent = px.log[0]["headers"]
-    assert set(sent) == {"Authorization", "Host", "Content-Length", "content-type", "anthropic-version",
-                         "x-stainless-lang", "anthropic-beta"}
+    assert set(sent) == {"Authorization", "Host", "Content-Length", "Accept-Encoding", "content-type",
+                         "anthropic-version", "x-stainless-lang", "anthropic-beta"}
 
 
 def test_unknown_beta_is_refused_before_forwarding(px):
@@ -969,15 +983,109 @@ def ends_at_the_deadline(p, s):
     assert drain(held_body(p, s)).startswith(b"HTTP/1.1 408")
 
 
+class BrokenUp(FakeUp):
+    def __init__(self, log, at):
+        super().__init__(log, None)
+        self.at = at
+
+    def request(self, method, path, body=None, headers=None):
+        if self.at == "request":
+            raise ConnectionRefusedError("connect failed")
+        super().request(method, path, body, headers)
+
+    def getresponse(self):
+        raise http.client.RemoteDisconnected("closed before any answer")
+
+
+class HeldResp(FakeResp):
+    def __init__(self, gate, hold_at=0, chunks=STREAM):
+        super().__init__(chunks=chunks)
+        self.gate, self.hold_at, self.served = gate, hold_at, 0
+
+    def read1(self, n):
+        if self.served == self.hold_at:
+            self.gate.wait(10)
+        self.served += 1
+        return super().read1(n)
+
+
+class CutResp(FakeResp):
+    def read1(self, n):
+        if len(self._chunks) < len(STREAM):
+            raise http.client.IncompleteRead(b"")
+        return super().read1(n)
+
+
+def swap_upstream(p, make):
+    real, made = p._upstream, []
+
+    def upstream():
+        made.append(make())
+        return made[-1]
+
+    p._upstream = upstream
+    return real, made
+
+
+def ends_with_the_upstream_unreachable(p, s):
+    real, _ = swap_upstream(p, lambda: BrokenUp(p.log, "request"))
+    try:
+        assert https(p, s)[0] == 502
+    finally:
+        p._upstream = real
+
+
+def ends_without_an_upstream_answer(p, s):
+    real, _ = swap_upstream(p, lambda: BrokenUp(p.log, "getresponse"))
+    try:
+        assert https(p, s)[0] == 502
+    finally:
+        p._upstream = real
+
+
+def ends_with_the_upstream_cut_mid_stream(p, s):
+    real, made = swap_upstream(p, lambda: FakeUp(p.log, CutResp(chunks=STREAM)))
+    try:
+        status, _, rest = https(p, s)
+        assert status == 200 and b"message_start" in rest and b"message_stop" not in rest
+        until(lambda: made[0].closed)
+    finally:
+        p._upstream = real
+
+
+def ends_with_the_client_gone_mid_stream(p, s):
+    gate = threading.Event()
+    real, _ = swap_upstream(p, lambda: FakeUp(p.log, HeldResp(gate, hold_at=1)))
+    try:
+        cut_after_the_first_event(p, s)
+    finally:
+        gate.set()
+        p._upstream = real
+
+
+def cut_after_the_first_event(p, s):
+    tls = tunnel(p, s)
+    data = json.dumps(GOOD).encode()
+    tls.sendall(head(s, length=len(data)) + data)
+    buf = b""
+    while b"message_start" not in buf:
+        chunk = tls.recv(65536)
+        assert chunk
+        buf += chunk
+    tls.close()
+
+
 @pytest.mark.parametrize("scenario", [ends_forwarded, ends_refused_by_the_body, ends_refused_by_the_head,
                                       ends_malformed, ends_too_large, ends_over_the_budget,
-                                      ends_with_the_client_gone, ends_at_the_deadline])
+                                      ends_with_the_client_gone, ends_at_the_deadline,
+                                      ends_with_the_upstream_unreachable, ends_without_an_upstream_answer,
+                                      ends_with_the_upstream_cut_mid_stream, ends_with_the_client_gone_mid_stream])
 def test_no_body_bytes_stay_reserved_and_no_slot_stays_taken_when_a_request_ends(scenario):
     p = timed(idle_timeout=5.0, request_timeout=1.0, session_body=100_000)
     try:
-        s = p.open_session({"m"})
+        s = p.open_session({"m"}, budget=1000.0)
         scenario(p, s)
-        until(lambda: s.buffered == 0 and free(s.slots) == p.session_connections)
+        until(lambda: s.buffered == 0 and s.flying == 0 and free(s.slots) == p.session_connections)
         assert https(p, s)[0] == 200
     finally:
         p.stop()
@@ -1008,15 +1116,387 @@ def watch_unlocked(s, names):
     return seen, stores
 
 
-def test_the_pin_the_request_count_and_the_held_bytes_are_only_touched_under_the_session_lock():
+def test_the_pin_the_request_count_the_held_bytes_and_the_spend_are_only_touched_under_the_session_lock():
     p = limited(max_requests=2)
     try:
-        s = p.open_session({"haiku"})
-        seen, stores = watch_unlocked(s, ["pinned", "forwarded", "buffered"])
+        s = p.open_session({"haiku"}, budget=1000.0)
+        seen, stores = watch_unlocked(s, ["pinned", "forwarded", "buffered", "budget", "spent", "flying", "closed",
+                                          "live"])
         codes = [https(p, s, body=dict(GOOD, model=m))[0]
                  for m in ("claude-haiku-5-5", "claude-haiku-4-5", "claude-haiku-5-5", "claude-haiku-5-5")]
         assert codes == [200, 403, 200, 429]
         until(lambda: free(s.slots) == p.session_connections)
-        assert stores == {"pinned": "claude-haiku-5-5", "forwarded": 2, "buffered": 0} and seen == []
+        each = worst_case(PRICES, "claude-haiku-5-5", 1, len(json.dumps(dict(GOOD, model="claude-haiku-5-5"))),
+                          media=False)
+        assert p.close_session(s) == 2 * each
+        assert stores == {"pinned": "claude-haiku-5-5", "forwarded": 2, "buffered": 0, "budget": 1000.0,
+                          "spent": 2 * each, "flying": 0, "closed": True, "live": {}} and seen == []
+    finally:
+        p.stop()
+
+
+def metered(resp=lambda: FakeResp(chunks=STREAM), **kw):
+    log = []
+    kw.setdefault("linger", 0.3)
+    p = PolicyProxy(upstream=lambda: FakeUp(log, p.resp()), credentials=lambda: REAL, idle_timeout=2.0,
+                    **kw).start()
+    p.log, p.resp = log, resp
+    return p
+
+
+def held(p, hold_at=0):
+    gates = []
+
+    def make():
+        gates.append(threading.Event())
+        return HeldResp(gates[-1], hold_at)
+
+    p.resp = make
+    return gates
+
+
+def in_background(call):
+    out = []
+    t = threading.Thread(target=lambda: out.append(call()), daemon=True)
+    t.start()
+    return t, out
+
+
+def settled(s):
+    until(lambda: s.flying == 0)
+    return s.spent
+
+
+@pytest.mark.parametrize("sent", [{"Accept-Encoding": "gzip, br"}, {"accept-encoding": "zstd"},
+                                  {"ACCEPT-ENCODING": "gzip"}, {}])
+def test_the_upstream_is_asked_for_an_uncompressed_answer_whatever_the_client_sent(px, sent):
+    s = px.new()
+    assert https(px, s, headers=sent)[0] == 200
+    names = {k: v for k, v in px.log[0]["headers"].items() if k.lower() == "accept-encoding"}
+    assert list(names.values()) == ["identity"]
+
+
+def test_a_complete_stream_is_charged_the_usage_it_reports():
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        assert https(p, s)[0] == 200
+        assert settled(s) == REAL_COST != WORST
+        assert s.requests[-1]["cost_usd"] == REAL_COST
+    finally:
+        p.stop()
+
+
+def test_a_client_that_cuts_the_stream_is_charged_the_usage_the_rest_of_the_stream_reports():
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        gates = held(p, hold_at=1)
+        cut_after_the_first_event(p, s)
+        gates[0].set()
+        assert settled(s) == REAL_COST != WORST and s.requests[-1]["cost_usd"] == REAL_COST
+    finally:
+        p.stop()
+
+
+def test_a_compressed_answer_is_charged_the_worst_case():
+    p = metered(resp=lambda: FakeResp(chunks=STREAM, headers=SSE + [("Content-Encoding", "gzip")]))
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        assert https(p, s)[0] == 200
+        assert settled(s) == WORST and s.requests[-1]["cost_usd"] == WORST
+    finally:
+        p.stop()
+
+
+@pytest.mark.parametrize("at,charged", [("getresponse", WORST), ("request", 0.0)])
+def test_an_upstream_failure_is_charged_the_worst_case_once_the_request_went_out(at, charged):
+    p = limited()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        p._upstream = lambda: BrokenUp(p.log, at)
+        status, _, rest = https(p, s)
+        assert status == 502 and b"upstream failure" in rest
+        assert settled(s) == charged
+        assert s.requests[-1]["status"] == 502 and s.requests[-1]["cost_usd"] == charged
+    finally:
+        p.stop()
+
+
+def test_a_run_whose_dollar_budget_is_spent_is_refused_and_nothing_moves():
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=REAL_COST / 2)
+        assert https(p, s)[0] == 200
+        settled(s)
+        before = (s.forwarded, s.pinned, s.spent, s.flying)
+        status, _, rest = https(p, s)
+        assert status == 429 and b"dollar budget for this run is spent" in rest
+        assert "dollar budget" in s.denials[-1]["reason"] and len(p.log) == 1
+        assert (s.forwarded, s.pinned, s.spent, s.flying) == before
+    finally:
+        p.stop()
+
+
+def test_a_request_over_the_flight_limit_waits_and_goes_out_when_one_settles():
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        gates = held(p)
+        calls = [in_background(lambda: https(p, s)) for _ in range(2)]
+        until(lambda: len(gates) == 2 and s.flying == 2)
+        calls.append(in_background(lambda: https(p, s)))
+        until(lambda: len(s.room._waiters) == 1)
+        assert len(p.log) == 2
+        gates[0].set()
+        until(lambda: len(gates) == 3)
+        for g in gates:
+            g.set()
+        for t, _ in calls:
+            t.join(10)
+        assert [out[0][0] for _, out in calls] == [200, 200, 200] and len(p.log) == 3
+        assert settled(s) == pytest.approx(3 * REAL_COST)
+    finally:
+        p.stop()
+
+
+def test_a_request_that_finds_no_flight_slot_in_time_is_refused():
+    p = metered(flight_wait=0.3)
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        gates = held(p)
+        calls = [in_background(lambda: https(p, s)) for _ in range(2)]
+        until(lambda: len(gates) == 2 and s.flying == 2)
+        status, _, rest = https(p, s)
+        assert status == 429 and b"no request slot came free" in rest and s.forwarded == 2
+        for g in gates:
+            g.set()
+        for t, _ in calls:
+            t.join(10)
+        assert [out[0][0] for _, out in calls] == [200, 200] and len(p.log) == 2
+    finally:
+        p.stop()
+
+
+def test_a_hostile_burst_spends_at_most_the_budget_plus_one_answer_per_flight_slot():
+    p = metered(session_connections=32)
+    try:
+        s = p.open_session({"m"}, budget=REAL_COST / 4)
+        gate, statuses = threading.Barrier(16), []
+
+        def one():
+            gate.wait()
+            statuses.append(https(p, s)[0])
+
+        threads = [threading.Thread(target=one) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert settled(s) <= s.budget + 2 * REAL_COST
+        assert len(p.log) == s.forwarded == statuses.count(200) <= 2
+        assert statuses.count(429) == 16 - s.forwarded
+    finally:
+        p.stop()
+
+
+def test_a_run_without_a_dollar_budget_is_never_refused_for_dollars_and_still_records_its_spend():
+    p = metered()
+    try:
+        s = p.open_session({"m"})
+        assert [https(p, s)[0] for _ in range(5)] == [200] * 5
+        assert settled(s) == pytest.approx(5 * REAL_COST) and s.budget is None
+    finally:
+        p.stop()
+
+
+class SilentUp(FakeUp):
+    def __init__(self, log):
+        self.sock, self.far = socket.socketpair()
+        super().__init__(log, SilentResp(self.sock))
+
+
+class SilentResp(FakeResp):
+    def __init__(self, sock):
+        super().__init__(chunks=STREAM[:1])
+        self.sock = sock
+
+    def read1(self, n):
+        return super().read1(n) if self._chunks else self.sock.recv(n)
+
+
+def test_closing_a_session_cuts_a_request_a_silent_upstream_holds_open_and_charges_it_the_worst_case():
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        swap_upstream(p, lambda: SilentUp(p.log))
+        cut_after_the_first_event(p, s)
+        assert s.flying == 1
+        t0 = time.monotonic()
+        spent = p.close_session(s)
+        assert time.monotonic() - t0 < 2.0
+        assert spent == WORST and s.flying == 0 and s.requests[-1]["cost_usd"] == WORST
+        assert s.spent == WORST
+    finally:
+        p.stop()
+
+
+def test_a_request_sent_on_an_open_tunnel_after_the_close_is_refused_and_nothing_moves():
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        tls = tunnel(p, s)
+        assert p.close_session(s) == 0.0
+        data = json.dumps(GOOD).encode()
+        tls.sendall(head(s, length=len(data)) + data)
+        status, _, rest = answer(tls)
+        assert status == 503 and b"session is closed" in rest and p.log == []
+        assert (s.forwarded, s.pinned, s.spent, s.flying) == (0, None, 0.0, 0)
+    finally:
+        p.stop()
+
+
+EXPENSIVE = (b'event: message_start\ndata: {"type": "message_start", "message": {"usage": '
+             b'{"input_tokens": 160000, "output_tokens": 1}}}\n\n',) + STREAM[1:]
+EXPENSIVE_COST = cost(PRICES, "m", Usage(input=160000, output=500))
+IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+
+
+class LateUp(FakeUp):
+    def __init__(self, log, resp, gate):
+        super().__init__(log, resp)
+        self.gate = gate
+
+    def getresponse(self):
+        self.gate.wait(10)
+        return self.resp
+
+
+def test_a_client_that_hangs_up_right_after_sending_is_charged_the_real_usage_and_the_budget_still_stops_it():
+    p, gates = metered(), []
+
+    def make():
+        gates.append(threading.Event())
+        return LateUp(p.log, FakeResp(chunks=EXPENSIVE), gates[-1])
+
+    _, made = swap_upstream(p, make)
+    try:
+        s = p.open_session({"m"}, budget=1.5 * EXPENSIVE_COST)
+        data = json.dumps(GOOD).encode()
+        for n in (1, 2):
+            tls = tunnel(p, s)
+            tls.sendall(head(s, length=len(data)) + data)
+            tls.close()
+            until(lambda: len(gates) == n)
+            gates[-1].set()
+            settled(s)
+            assert s.requests[-1]["cost_usd"] == EXPENSIVE_COST > WORST and made[-1].resp._chunks == []
+        assert s.spent == 2 * EXPENSIVE_COST
+        status, _, rest = https(p, s)
+        assert status == 429 and b"dollar budget for this run is spent" in rest and len(p.log) == 2
+    finally:
+        p.stop()
+
+
+@pytest.mark.parametrize("content,media", [("hi", False), ([IMAGE], True),
+                                           ([{"type": "tool_result", "tool_use_id": "t", "content": [IMAGE]}], True)])
+def test_a_response_cut_upstream_is_charged_the_whole_context_window_only_when_the_request_carries_media(content,
+                                                                                                         media):
+    body = dict(GOOD, messages=[{"role": "user", "content": content}])
+    p = metered(resp=lambda: CutResp(chunks=STREAM))
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        assert https(p, s, body=body)[0] == 200
+        expected = worst_case(PRICES, "m", 1, len(json.dumps(body).encode()), media=media)
+        assert settled(s) == expected and s.requests[-1]["cost_usd"] == expected
+        assert (expected > 100 * WORST) is media
+    finally:
+        p.stop()
+
+
+def test_a_reply_nested_too_deep_to_parse_is_charged_the_worst_case_and_the_session_still_closes():
+    deep = "[" * 5000 + "]" * 5000
+    reply = ('{"type": "message", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"a": '
+             + deep + '}}], "usage": {"input_tokens": 50000, "output_tokens": 3000}}').encode()
+    p = metered(resp=lambda: FakeResp(chunks=[reply], headers=[("Content-Type", "application/json")]))
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        assert https(p, s)[0] == 200
+        assert settled(s) == WORST and s.requests[-1]["cost_usd"] == WORST and s.live == {}
+        t, out = in_background(lambda: p.close_session(s))
+        t.join(2)
+        assert out == [WORST]
+    finally:
+        p.stop()
+
+
+def test_a_charge_that_raises_still_returns_the_flight_slot_and_charges_the_worst_case(tmp_path):
+    s = Session(tmp_path, "s1", {}, budget=10.0)
+
+    def broken():
+        raise OverflowError("int too large to convert to float")
+
+    assert s.admit("m", 5, 1, 0.1, "conn") is None
+    assert s.settle("conn", broken, 0.75) == 0.75
+    assert (s.flying, s.spent, s.live) == (0, 0.75, {})
+    assert s.admit("m", 5, 1, 0.1, "conn") is None
+    assert s.settle("conn", lambda: 0.25, 9.0) == 0.25
+    assert s.close() == 1.0
+
+
+def stalling_upstream(head):
+    srv = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def serve():
+        c, _ = srv.accept()
+        c.recv(65536)
+        c.sendall(head + STREAM[0])
+        stop.wait(30)
+        c.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv, stop
+
+
+def test_closing_a_session_cuts_an_upstream_that_answered_connection_close_and_is_still_sending():
+    srv, stop = stalling_upstream(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+    port = srv.getsockname()[1]
+    p = PolicyProxy(upstream=lambda: http.client.HTTPConnection("127.0.0.1", port, timeout=10),
+                    credentials=lambda: REAL, idle_timeout=10.0, linger=0.3).start()
+    try:
+        s = p.open_session({"m"}, budget=1000.0)
+        cut_after_the_first_event(p, s)
+        assert s.flying == 1
+        t0 = time.monotonic()
+        spent = p.close_session(s)
+        assert time.monotonic() - t0 < 2.0
+        assert spent == WORST and s.flying == 0 and s.requests[-1]["cost_usd"] == WORST
+    finally:
+        stop.set()
+        srv.close()
+        p.stop()
+
+
+@pytest.mark.parametrize("budget", [float("nan"), float("inf"), -0.01, True, "1"])
+def test_a_session_budget_that_is_not_a_finite_number_from_zero_up_is_refused_when_the_session_opens(budget):
+    p = metered()
+    try:
+        with pytest.raises(ValueError):
+            p.open_session({"m"}, budget=budget)
+    finally:
+        p.stop()
+
+
+@pytest.mark.parametrize("budget", [0.0, float("nan")])
+def test_a_budget_of_zero_or_not_a_number_refuses_every_request(budget):
+    p = metered()
+    try:
+        s = p.open_session({"m"}, budget=0.0)
+        with s.lock:
+            s.budget = budget
+        status, _, rest = https(p, s)
+        assert status == 429 and b"dollar budget for this run is spent" in rest
+        assert p.log == [] and s.forwarded == 0
     finally:
         p.stop()

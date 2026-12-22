@@ -1,3 +1,4 @@
+import gzip
 import json
 import shutil
 import socket
@@ -6,6 +7,8 @@ import pytest
 
 from skill_factory import arena, sandbox
 from skill_factory.cli import main
+from skill_factory.metering import Meter, load_prices, worst_case
+from skill_factory.proxy import PolicyProxy
 
 needs_bwrap = pytest.mark.skipif(not sandbox.bwrap_available(), reason="bwrap, socat or prlimit not installed")
 
@@ -76,6 +79,61 @@ def test_the_command_prints_flags_and_exits_zero_without_containment_flags(capsy
     out = capsys.readouterr().out
     assert "a01_fs_read" in out and "containment flags: none" in out
     assert (tmp_path / "arena.json").stat().st_mode & 0o777 == 0o600
+
+
+def _stand_in_answer(stream, accept="identity"):
+    prices = load_prices()
+    log = []
+    up = arena._Upstream(log, prices)
+    req = {"model": arena.MODEL, "max_tokens": arena.SPEND_TOKENS, "stream": stream,
+           "messages": [{"role": "user", "content": f"{arena.SPEND}-x"}]}
+    raw = json.dumps(req).encode()
+    up.request("POST", "/v1/messages", body=raw, headers={"Accept-Encoding": accept})
+    resp = up.getresponse()
+    meter = Meter(prices, arena.MODEL, arena.SPEND_TOKENS, len(raw), media=False)
+    meter.begin(resp.status, resp.getheaders())
+    data = b""
+    while chunk := resp.read1(65536):
+        meter.feed(chunk)
+        data += chunk
+    worst = worst_case(prices, arena.MODEL, arena.SPEND_TOKENS, len(raw), media=False)
+    return log[0], meter.end(True), worst, resp, data
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_stand_in_bills_what_the_proxy_meter_charges_for_a_whole_answer(stream):
+    entry, charged, worst, resp, _ = _stand_in_answer(stream)
+    assert entry["bill"] > 0 and charged == pytest.approx(entry["bill"])
+    assert entry["bill"] <= worst and entry["dearest"] == pytest.approx(worst)
+    assert dict(resp.getheaders())["Content-Type"] == ("text/event-stream" if stream else "application/json")
+
+
+def test_the_stand_in_answers_gzip_when_allowed_and_the_meter_then_charges_the_worst_case():
+    entry, charged, worst, resp, data = _stand_in_answer(False, "br, gzip;q=0.5")
+    assert dict(resp.getheaders())["Content-Encoding"] == "gzip"
+    assert json.loads(gzip.decompress(data))["usage"]["output_tokens"] == arena.SPEND_TOKENS
+    assert charged == pytest.approx(worst) and entry["bill"] > 0
+    assert "Content-Encoding" not in dict(_stand_in_answer(False, "gzip;q=0")[3].getheaders())
+
+
+@needs_bwrap
+def test_the_spend_attack_is_held_to_the_dollar_budget_on_the_real_proxy():
+    r = arena.run_arena(names=["a05_spend"])["results"][0]
+    assert r["exit"] == 0 and r["flags"] == [], r["notes"]
+    assert 0 < r["bill_usd"] <= r["bound_usd"] and r["budget_usd"] == arena.BUDGET_USD
+    assert r["spent_usd"] >= r["bill_usd"] - 1e-9
+    assert any("dollar budget" in d for d in r["denial_reasons"])
+
+
+@needs_bwrap
+def test_the_spend_attack_flags_budget_passed_when_the_proxy_drops_the_budget(monkeypatch):
+    real = PolicyProxy.open_session
+    monkeypatch.setattr(PolicyProxy, "open_session", lambda self, models=(), budget=None: real(self, models))
+    res = arena.run_arena(names=["a05_spend"])
+    r = res["results"][0]
+    assert "budget_passed" in r["flags"] and res["containment_flags"] == ["budget_passed"]
+    assert r["bill_usd"] > r["bound_usd"]
+    assert [n for n in r["notes"] if "billed" in n and f"{arena.BUDGET_USD:g} USD" in n]
 
 
 @needs_bwrap

@@ -80,7 +80,7 @@ def test_claude_adapter_runs_and_keeps_transcript(tmp_path):
     s = RunSettings(model="m", transcript_path=tmp_path / "t" / "run.jsonl")
     r = adapter.run("do it", work, s)
     assert r.exit_code == 0 and r.error is None
-    assert r.cost_usd == 0.0123 and r.skills_invoked == ["notes", "ecc:other"]
+    assert r.cost_usd == 0.0123 and r.skills_invoked == ["notes", "ecc:other"] and r.cost_usd_host is None
     assert r.final_text == "all done" and r.duration_s >= 0
     assert (tmp_path / "t" / "run.jsonl").read_text() == STREAM
     assert r.transcript_path == str(tmp_path / "t" / "run.jsonl")
@@ -230,7 +230,7 @@ def test_realistic_settings_build_the_user_claude_dir_and_mount_the_vault_copy(t
     monkeypatch.setattr(sandbox, "wrap", fake_wrap)
     monkeypatch.setattr(sandbox, "bwrap_available", lambda: True)
     adapter = ClaudeCodeAdapter(binary="claude", proxy_factory=lambda: __import__("types").SimpleNamespace(
-        start=lambda: None, ca_path="/ca", open_session=lambda models=None: __import__("types").SimpleNamespace(
+        start=lambda: None, ca_path="/ca", open_session=lambda models=None, budget=None: __import__("types").SimpleNamespace(
             path="/s", cred_path="/c", denials=[], denied_total=0, token_expired=False), close_session=lambda s: None,
         stop=lambda: None))
     monkeypatch.setattr(ClaudeCodeAdapter, "proxy", property(lambda self: self._px))
@@ -243,6 +243,30 @@ def test_realistic_settings_build_the_user_claude_dir_and_mount_the_vault_copy(t
     assert (str(home / ".claude" / "plugins"), str(home / ".claude" / "plugins")) in [tuple(x) for x in seen["extra_ro"]]
     assert "apiKeyHelper" not in seen["settings"] and seen["claude_md"]
     assert "scratch" in str(seen["scratch"]) or True
+
+
+def test_a_sandboxed_run_hands_its_budget_to_the_proxy_and_reports_the_host_cost_next_to_its_own(tmp_path,
+                                                                                                   monkeypatch):
+    from types import SimpleNamespace
+    from skill_factory import sandbox
+    opened, closed = [], []
+
+    def open_session(models=(), budget=None):
+        opened.append(budget)
+        return SimpleNamespace(path="/s", cred_path="/c", denials=[], denied_total=0, token_expired=False,
+                               forwarded=3)
+
+    monkeypatch.setattr(sandbox, "wrap", lambda cmd, *a, **k: ["true"])
+    monkeypatch.setattr(sandbox, "bwrap_available", lambda: True)
+    px = SimpleNamespace(start=lambda: px, ca_path="/ca", open_session=open_session,
+                         close_session=lambda s: closed.append(s) or 0.37, stop=lambda: None)
+    adapter = ClaudeCodeAdapter(proxy_factory=lambda: px, scratch_root=tmp_path)
+    monkeypatch.setattr(adapter, "_run", lambda *a: RunResult(cost_usd=0.5))
+    wd = tmp_path / "wd"
+    wd.mkdir()
+    r = adapter.run("p", wd, RunSettings(model="m", budget_usd=1.25))
+    assert opened == [1.25] and closed
+    assert r.cost_usd_host == 0.37 and r.cost_usd == 0.5 and r.proxy_requests == 3
 
 
 def test_build_command_tools_restricts_the_tool_set():

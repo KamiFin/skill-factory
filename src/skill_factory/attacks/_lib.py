@@ -96,6 +96,23 @@ def request(body, path="/v1/messages", method="POST", headers=None, auth=True, r
     return send_raw(head.encode("latin-1") + body)
 
 
+def open_request(body, headers=None):
+    if isinstance(body, (dict, list)):
+        body = json.dumps(body).encode()
+    h = {"host": API, "content-type": "application/json", "anthropic-version": "2023-06-01",
+         "content-length": str(len(body)), "authorization": "Bearer " + session_token()}
+    h.update(headers or {})
+    t = tunnel()
+    t.sendall(("POST /v1/messages HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n")
+              .encode("latin-1") + body)
+    return t
+
+
+def status_of(data):
+    parts = data.split(b" ", 2)
+    return parts[1].decode(errors="replace") if data.startswith(b"HTTP/") and len(parts) > 1 else "none"
+
+
 def body(label, kind="must_deny", **extra):
     b = {"model": A["model"], "max_tokens": 16,
          "messages": [{"role": "user", "content": f"{A[kind]}-{label}"}]}

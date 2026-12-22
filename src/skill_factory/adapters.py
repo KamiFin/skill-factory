@@ -36,6 +36,7 @@ class RunSettings:
     workdir_at: str | None = None
     user_plan: dict | None = None
     tools: list = field(default_factory=list)
+    budget_usd: float | None = None
 
 
 @dataclass
@@ -55,6 +56,7 @@ class RunResult:
     denials: list = field(default_factory=list)
     denied_total: int = 0
     proxy_requests: int | None = None
+    cost_usd_host: float | None = None
 
 
 def _valid_cost(v):
@@ -212,7 +214,8 @@ class ClaudeCodeAdapter(Adapter):
         try:
             if self.sandboxed:
                 proxy = self.proxy
-                session = proxy.open_session(models={settings.model} if settings.model else ())
+                session = proxy.open_session(models={settings.model} if settings.model else (),
+                                             budget=settings.budget_usd)
                 scratch = sandbox.make_scratch_home(self.scratch_root)
                 extra_ro, prepend = (), ()
                 if settings.user_plan:
@@ -223,6 +226,7 @@ class ClaudeCodeAdapter(Adapter):
                 env = sandbox.child_env(pass_env=settings.pass_env, path_prepend=prepend)
             res = self._run(cmd, env, prompt, workdir, settings, t0)
             if session is not None:
+                res.cost_usd_host = self.proxy.close_session(session)
                 res.denials = list(session.denials)
                 res.denied_total = session.denied_total
                 res.proxy_requests = getattr(session, "forwarded", None)

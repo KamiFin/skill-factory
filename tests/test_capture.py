@@ -84,7 +84,7 @@ def test_run_record_fields(base, suite_dir, tmp_path):
 def test_arm_sources_and_agent_in_results(base, suite_dir, tmp_path):
     _, res = do_run(base, suite_dir, tmp_path)
     assert res["arm_sources"]["none"] is None and res["arm_sources"]["new"]["kind"] == "file"
-    assert res["agent"]["adapter"] == "StubAdapter" and res["schema_version"] == 4
+    assert res["agent"]["adapter"] == "StubAdapter" and res["schema_version"] == 5
 
 
 def test_errored_run_still_has_lifecycle_events_and_phases(base, suite_dir, tmp_path):
@@ -111,6 +111,17 @@ def test_validator_flags_a_broken_record(base, suite_dir, tmp_path):
     res["runs"][1].pop("prompt")
     problems = validate_results(res)
     assert len(problems) >= 2
+
+
+def test_a_schema_5_record_without_the_host_cost_keys_is_reported(base, suite_dir, tmp_path):
+    _, res = do_run(base, suite_dir, tmp_path)
+    assert res["schema_version"] == 5 and validate_results(json.loads(json.dumps(res))) == []
+    res.pop("max_run_usd")
+    res["runs"][0].pop("cost_usd_host")
+    res["runs"][1].pop("budget_usd")
+    problems = validate_results(res)
+    assert "missing top-level key max_run_usd" in problems
+    assert any("cost_usd_host" in p for p in problems) and any("budget_usd" in p for p in problems)
 
 
 def test_events_are_sorted_by_time_and_flag_unknown_times(base, suite_dir, tmp_path):

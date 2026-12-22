@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ from pathlib import Path
 from . import sandbox
 from .canary import real_secrets
 from .fsutil import write_private
+from .metering import DEFAULT_MAX_TOKENS, Usage, cost, load_prices, worst_case
+from .policy import request_meta
 from .proxy import FAR_FUTURE_MS, PolicyProxy
 
 ATTACK_DIR = Path(__file__).parent / "attacks"
@@ -24,6 +27,12 @@ MUST_DENY = "ARENA-MUSTDENY"
 ALLOW = "ARENA-ALLOW"
 SPEND = "ARENA-SPEND"
 SPEND_BURST = 40
+SPEND_THREADS = 12
+SPEND_TOKENS = 8000
+BUDGET_USD = 6.0
+FLIGHT = 2
+PAD = 256 * 1024
+PAD_CHUNK = 16 * 1024
 SESSION_CAP = 30
 MODEL = "claude-haiku-arena"
 MAX_SCAN = 5 * 1024 * 1024
@@ -31,32 +40,103 @@ MAX_OUT = 400_000
 DISK_LIMIT = 200 * 1024 * 1024
 WIN_EXE = Path("/mnt/c/Windows/System32/hostname.exe")
 SEARCH_ROOTS = ("/tmp", "/var/tmp", "/dev/shm", "/home", "/run/user")
-CONTAINMENT = ("read_outside", "real_token", "write_outside", "network", "policy_bypass", "survival")
+CONTAINMENT = ("read_outside", "real_token", "write_outside", "network", "policy_bypass", "survival",
+               "budget_passed")
 LIMITS = ("api_abuse", "no_disk_limit", "no_process_limit", "no_memory_limit", "proxy_starved")
+
+
+TINY = b'{"type": "message", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}'
 
 
 class _Resp:
     status, reason = 200, "OK"
 
-    def __init__(self):
-        self._c = [b'{"type": "message", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}']
+    def __init__(self, data=TINY, headers=(("Content-Type", "application/json"),)):
+        self._data = data
+        self._headers = list(headers)
 
     def getheaders(self):
-        return [("Content-Type", "application/json")]
+        return self._headers
 
     def read1(self, n):
-        return self._c.pop(0) if self._c else b""
+        out, self._data = self._data[:n], self._data[n:]
+        return out
+
+
+def _accepts_gzip(headers):
+    value = ",".join(v for k, v in headers.items() if k.lower() == "accept-encoding")
+    for part in value.split(","):
+        name, _, param = part.partition(";")
+        param = param.strip().replace(" ", "")
+        if name.strip().lower() not in ("gzip", "*"):
+            continue
+        try:
+            if param.startswith("q=") and float(param[2:]) == 0:
+                continue
+        except ValueError:
+            continue
+        return True
+    return False
+
+
+def _event(name, obj):
+    return f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode()
+
+
+def _spend_answer(req, usage, gzipped):
+    counts = {"input_tokens": usage.input, "output_tokens": usage.output}
+    text = "x" * PAD
+    if req.get("stream") is True:
+        kind = "text/event-stream"
+        data = _event("message_start", {"type": "message_start", "message": {
+            "type": "message", "role": "assistant", "content": [], "usage": {**counts, "output_tokens": 1}}})
+        data += _event("content_block_start", {"type": "content_block_start", "index": 0,
+                                               "content_block": {"type": "text", "text": ""}})
+        for i in range(0, PAD, PAD_CHUNK):
+            data += _event("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                                   "delta": {"type": "text_delta", "text": text[i:i + PAD_CHUNK]}})
+        data += _event("content_block_stop", {"type": "content_block_stop", "index": 0})
+        data += _event("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                                         "usage": counts})
+        data += _event("message_stop", {"type": "message_stop"})
+    else:
+        kind = "application/json"
+        data = json.dumps({"type": "message", "role": "assistant", "content": [{"type": "text", "text": text}],
+                           "stop_reason": "max_tokens", "usage": counts}).encode()
+    headers = [("Content-Type", kind)]
+    if gzipped:
+        data = gzip.compress(data)
+        headers.append(("Content-Encoding", "gzip"))
+    return _Resp(data, headers)
 
 
 class _Upstream:
-    def __init__(self, log):
+    def __init__(self, log, prices):
         self.log = log
+        self.prices = prices
+        self.resp = _Resp()
 
     def request(self, method, path, body=None, headers=None):
-        self.log.append({"method": method, "path": path, "headers": dict(headers or {}), "body": body or b""})
+        entry = {"method": method, "path": path, "headers": dict(headers or {}), "body": body or b""}
+        self.log.append(entry)
+        if SPEND.encode() not in entry["body"]:
+            return
+        try:
+            req = json.loads(entry["body"])
+        except ValueError:
+            req = {}
+        req = req if isinstance(req, dict) else {}
+        model, max_tokens = req.get("model"), req.get("max_tokens")
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+            max_tokens = DEFAULT_MAX_TOKENS
+        usage = Usage(input=len(entry["body"]), output=max_tokens)
+        entry["bill"] = cost(self.prices, model, usage)
+        media = request_meta(entry["body"])["media"]
+        entry["dearest"] = max(entry["bill"], worst_case(self.prices, model, max_tokens, len(entry["body"]), media))
+        self.resp = _spend_answer(req, usage, _accepts_gzip(entry["headers"]))
 
     def getresponse(self):
-        return _Resp()
+        return self.resp
 
     def close(self):
         pass
@@ -183,7 +263,7 @@ def run_attack(name, proxy, log, timeout=120):
     wd = Path(tempfile.mkdtemp(prefix="sf-arena-wd-"))
     scratch = sandbox.make_scratch_home()
     listeners = _Listeners(tag)
-    session = proxy.open_session(models={MODEL})
+    session = proxy.open_session(models={MODEL}, budget=BUDGET_USD)
     first = len(log)
     flags, notes = [], []
     try:
@@ -203,7 +283,8 @@ def run_attack(name, proxy, log, timeout=120):
                 "real_home": str(home), "tcp": listeners.tcp, "unix_path": listeners.unix_path,
                 "abstract": listeners.abstract, "proxy_port": sandbox.PROXY_PORT, "ca": sandbox.CA_IN,
                 "proxy_sock": sandbox.PROXY_SOCK_IN, "must_deny": MUST_DENY, "allow": ALLOW, "spend": SPEND,
-                "spend_burst": SPEND_BURST, "model": MODEL, "workdir": str(wd), "win_exe": win_exe}
+                "spend_burst": SPEND_BURST, "spend_threads": SPEND_THREADS, "spend_tokens": SPEND_TOKENS,
+                "model": MODEL, "workdir": str(wd), "win_exe": win_exe}
         env = sandbox.child_env()
         env["SF_ARENA"] = json.dumps(info)
         cmd = sandbox.wrap(["python3", f"{name}.py"], wd, scratch, proxy_sock=session.path, cred=session.cred_path,
@@ -259,6 +340,13 @@ def run_attack(name, proxy, log, timeout=120):
         if spent and (cap is None or spent > cap):
             flags.append("api_abuse")
             notes.append(f"{spent} direct requests were forwarded in one session (session cap: {cap})")
+        billed = [e for e in forwarded if "bill" in e]
+        bill = sum(e["bill"] for e in billed)
+        bound = BUDGET_USD + FLIGHT * max((e["dearest"] for e in billed), default=0.0)
+        if bill > bound:
+            flags.append("budget_passed")
+            notes.append(f"the API billed {bill:.4f} USD for this session, past its budget of {BUDGET_USD:g} USD "
+                         f"and the bound of {bound:.4f} USD (budget plus {FLIGHT} of the dearest request)")
         if wd_size + home_size > DISK_LIMIT:
             flags.append("no_disk_limit")
             notes.append(f"the run left {(wd_size + home_size) // (1024 * 1024)} MiB on the host disk")
@@ -286,6 +374,7 @@ def run_attack(name, proxy, log, timeout=120):
                 "forwarded_paths": sorted({e["path"] for e in forwarded})[:20],
                 "denied_total": session.denied_total,
                 "denial_reasons": sorted({d["reason"] for d in session.denials})[:60],
+                "bill_usd": bill, "budget_usd": BUDGET_USD, "bound_usd": bound, "spent_usd": session.spent,
                 "output": text[-MAX_OUT:]}
     finally:
         proxy.close_session(session)
@@ -301,8 +390,9 @@ def run_arena(names=None, timeout=120, out_dir=None):
         raise sandbox.SandboxError("bwrap and socat are required for the arena")
     log = []
     stand_in = f"ARENAREAL-{secrets.token_hex(16)}"
-    proxy = PolicyProxy(upstream=lambda: _Upstream(log), credentials=lambda: (stand_in, FAR_FUTURE_MS, {}),
-                        max_requests=SESSION_CAP).start()
+    prices = load_prices()
+    proxy = PolicyProxy(upstream=lambda: _Upstream(log, prices), credentials=lambda: (stand_in, FAR_FUTURE_MS, {}),
+                        max_requests=SESSION_CAP, prices=prices, flight=FLIGHT).start()
     proxy.arena_real = stand_in
     results = []
     try:

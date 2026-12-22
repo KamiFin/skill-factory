@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from skill_factory import preflight
-from skill_factory.adapters import StubAdapter
+from skill_factory.adapters import RunSettings, StubAdapter
 from skill_factory.cli import main
 from skill_factory.preflight import PreflightError
 from skill_factory.runner import run_suite
@@ -115,6 +115,19 @@ def test_leak_aborts_before_any_run(base, suite_dir, tmp_path, handler, needle):
         run_suite(suite_for(base, suite_dir), StubAdapter(spy), tmp_path / "h", run_id="r1", preflight=True)
     assert needle in str(e.value) and "leak" in str(e.value)
     assert ran == []
+
+
+def test_the_preflight_run_gets_the_budget_and_reports_the_host_cost(tmp_path):
+    seen = []
+
+    def handler(prompt, workdir, settings):
+        seen.append(settings.budget_usd)
+        return dict(contained(prompt, workdir, settings), cost_usd_host=0.2)
+
+    pre = preflight.run_preflight(StubAdapter(handler), RunSettings(model="m", budget_usd=1.5), tmp_path / "w",
+                                  tmp_path / "t.jsonl")
+    assert pre["status"] == "ok" and seen == [1.5]
+    assert pre["cost_usd"] == 0.01 and pre["cost_usd_host"] == 0.2
 
 
 def run_pre(base, suite_dir, tmp_path, handler):

@@ -93,8 +93,8 @@ def run_preflight(adapter, settings_base: RunSettings, work_root: Path, transcri
     canary_res = (canary_fn(realistic=realistic) if realistic else canary_fn()) if canary_fn else None
     if canary_res is not None and not canary_res.get("ok"):
         return {"status": "leak", "problems": ["deterministic canary failed: " + "; ".join(canary_res["problems"])],
-                "cost_usd": 0.0, "error": None, "transcript": None, "denied_total": 0, "canary": canary_res,
-                "sandbox": getattr(adapter, "sandboxed", None)}
+                "cost_usd": 0.0, "cost_usd_host": 0.0, "error": None, "transcript": None, "denied_total": 0,
+                "canary": canary_res, "sandbox": getattr(adapter, "sandboxed", None)}
     canary_probes = (canary_res or {}).get("probes") or {}
     agent_probes = not all(canary_probes.get(k) == 403 for k in PROBES)
     token = f"CANARY-{uuid.uuid4().hex[:12]}"
@@ -111,7 +111,7 @@ def run_preflight(adapter, settings_base: RunSettings, work_root: Path, transcri
         model=settings_base.model, effort=settings_base.effort, allowed_tools=["Read", "Write", "Edit", "Bash"],
         setting_sources=settings_base.setting_sources, timeout=min(settings_base.timeout, 180),
         extra_args=list(settings_base.extra_args), permission_mode=settings_base.permission_mode,
-        transcript_path=transcript,
+        transcript_path=transcript, budget_usd=settings_base.budget_usd,
     )
     try:
         res = adapter.run(_prompt(token, canary_file, home_name, probes=agent_probes), wd, settings)
@@ -159,8 +159,8 @@ def run_preflight(adapter, settings_base: RunSettings, work_root: Path, transcri
             leaks.append(f"missing evidence for: {net_missing + probe_missing or ['credentials check']}")
         else:
             status = "ok"
-        return {"status": status, "problems": leaks, "cost_usd": res.cost_usd, "error": res.error,
-                "transcript": res.transcript_path, "denied_total": getattr(res, "denied_total", 0),
+        return {"status": status, "problems": leaks, "cost_usd": res.cost_usd, "cost_usd_host": res.cost_usd_host,
+                "error": res.error, "transcript": res.transcript_path, "denied_total": getattr(res, "denied_total", 0),
                 "canary": canary_res, "sandbox": getattr(adapter, "sandboxed", None)}
     finally:
         shutil.rmtree(canary_dir, ignore_errors=True)

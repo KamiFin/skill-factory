@@ -21,6 +21,7 @@ def _group(runs):
         "errors": sum(1 for r in runs if r["status"] == "error"),
         "pass_rate": (sum(1 for r in runs if r["passed"]) / len(runs)) if runs else None,
         "mean_cost_usd": _mean([r.get("cost_usd") for r in runs]),
+        "mean_cost_usd_host": _mean([r.get("cost_usd_host") for r in runs]),
         "mean_duration_s": _mean([r.get("duration_s") for r in runs]),
     }
 

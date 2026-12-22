@@ -76,6 +76,18 @@ def test_summary_text_contents(base, suite_dir, tmp_path):
     assert chr(8212) not in text
 
 
+def test_summary_shows_the_host_cost_next_to_the_reported_cost(base, suite_dir, tmp_path):
+    def host_writer(prompt, workdir, settings):
+        return dict(writer(prompt, workdir, settings), cost_usd_host=0.03)
+
+    suite = parse_suite(base, suite_dir)
+    lines = summary_text(run_suite(suite, StubAdapter(host_writer), tmp_path / "home", run_id="r1")).splitlines()
+    header = next(line for line in lines if line.startswith("arm"))
+    assert header.index("cost$") < header.index("host$") < header.index("secs")
+    row = next(line for line in lines if line.startswith("new "))
+    assert "0.0200" in row and "0.0300" in row and row.index("0.0200") < row.index("0.0300")
+
+
 def test_summary_marks_partial(base, suite_dir, tmp_path):
     suite, res = do_run(base, suite_dir, tmp_path, runs=3, max_usd=0.05, workers=1)
     assert "PARTIAL" in summary_text(res)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 TOP_KEYS = ["schema_version", "run_id", "suite", "skill", "started_at", "finished_at", "partial", "max_usd",
-            "spent_usd", "runs_per_case", "arms", "cases", "agent", "arm_sources", "preflight", "settings",
-            "negative_control", "runs", "metrics", "out_dir", "environment"]
+            "max_run_usd", "spent_usd", "runs_per_case", "arms", "cases", "agent", "arm_sources", "preflight",
+            "settings", "negative_control", "runs", "metrics", "out_dir", "environment"]
 RUN_KEYS = ["arm", "case", "rep", "status", "passed", "error", "prompt", "skill_sha", "agent", "phases",
-            "started_at", "graders", "cost_usd", "duration_s", "skills_invoked", "skills", "tool_calls", "turns",
-            "tokens", "triggered", "transcript", "exit_code", "denials", "denied_total", "events"]
+            "started_at", "graders", "cost_usd", "cost_usd_host", "budget_usd", "duration_s", "skills_invoked",
+            "skills", "tool_calls", "turns", "tokens", "triggered", "transcript", "exit_code", "denials",
+            "denied_total", "events"]
 PHASE_KEYS = ["fixture_build_s", "skill_install_s", "run_s", "grade_s", "total_s"]
 AGENT_KEYS = ["adapter", "agent", "agent_version", "sandbox", "model", "effort"]
 EVENT_TYPES = ["fixture_built", "skill_installed", "run_started", "skill_invoked", "tool_call", "run_finished",

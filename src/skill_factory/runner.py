@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from . import realenv, sandbox
@@ -19,7 +19,7 @@ from .graders import _load_ref, run_graders, snapshot
 from .metrics import compute_metrics
 from .preflight import PreflightError, run_preflight
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SUMMARY_LEN = 200
 
 
@@ -266,8 +266,70 @@ def _run_events(ev, calls, skills, run_start):
             ev.add("skill_invoked", e, k, skill=s["skill"], order=s["index"], tool_call=c["index"])
 
 
+class _ReportedGate:
+    def __init__(self, max_usd, spent):
+        self.max_usd, self.spent = max_usd, spent
+        self.cond = threading.Condition()
+        self.n, self.max_cost, self.have_data = 0, 0.0, False
+
+    def admit(self):
+        with self.cond:
+            while True:
+                if self.max_usd is None:
+                    self.n += 1
+                    return True, None
+                if self.spent >= self.max_usd:
+                    return False, None
+                if not self.have_data and self.n > 0:
+                    self.cond.wait()
+                    continue
+                if self.spent + (self.n + 1) * self.max_cost <= self.max_usd:
+                    self.n += 1
+                    return True, None
+                if self.n == 0:
+                    return False, None
+                self.cond.wait()
+
+    def release(self, budget, cost, host):
+        with self.cond:
+            self.n -= 1
+            if cost is not None:
+                self.spent += cost
+                self.have_data = True
+                self.max_cost = max(self.max_cost, cost)
+            self.cond.notify_all()
+
+
+class _Allocator:
+    def __init__(self, max_usd, spent, workers, max_run_usd):
+        self.max_usd, self.spent, self.workers, self.max_run_usd = max_usd, spent, max(1, workers), max_run_usd
+        self.cond = threading.Condition()
+        self.grants = []
+
+    def admit(self):
+        with self.cond:
+            while True:
+                share = self.max_run_usd
+                if share is None:
+                    share = (self.max_usd - self.spent) / self.workers
+                grant = min(share, self.max_usd - self.spent - sum(self.grants))
+                if grant > 0:
+                    self.grants.append(grant)
+                    return True, grant
+                if not self.grants:
+                    return False, None
+                self.cond.wait()
+
+    def release(self, budget, cost, host):
+        with self.cond:
+            self.grants.remove(budget)
+            self.spent += budget if host is None else host
+            self.cond.notify_all()
+
+
 def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, max_usd=None, seed=None,
-              keep=False, overrides=None, run_id=None, progress=None, preflight=None, checkpoint=None) -> dict:
+              keep=False, overrides=None, run_id=None, progress=None, preflight=None, checkpoint=None,
+              max_run_usd=None) -> dict:
     home = Path(home)
     run_id = run_id or datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     arm_names = list(arms) if arms else list(suite.arms)
@@ -293,13 +355,17 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
     prompt_fn = _load_ref(suite.prompt, suite.base_dir) if suite.prompt else None
 
     env_live, env_report = _environment(suite)
-    spent = [0.0]
+    metered = bool(adapter.sandboxed) and max_usd is not None
+    spent = 0.0
     pre = None
     if preflight if preflight is not None else adapter.real:
-        pre = run_preflight(adapter, _settings(suite, overrides, None), work_root,
-                            out_dir / "transcripts" / "_preflight.jsonl",
+        pre_settings = replace(_settings(suite, overrides, None), budget_usd=max_usd if metered else None)
+        pre = run_preflight(adapter, pre_settings, work_root, out_dir / "transcripts" / "_preflight.jsonl",
                             realistic={"vault": suite.vault, "plan": env_live["plan"]} if env_live else None)
-        spent[0] += pre["cost_usd"] or 0.0
+        if not metered:
+            spent += pre["cost_usd"] or 0.0
+        else:
+            spent += max_usd if pre["cost_usd_host"] is None else pre["cost_usd_host"]
         if pre["status"] != "ok":
             raise PreflightError(f"preflight {pre['status']}: {'; '.join(pre['problems']) or pre['error']} "
                                  f"(transcript {pre['transcript']})")
@@ -321,50 +387,24 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
 
     jobs = [(a, cid, r) for a in arm_names for cid in case_ids for r in range(runs)]
     random.Random(seed).shuffle(jobs)
-    cond = threading.Condition()
-    flight = {"n": 0, "max_cost": 0.0, "have_data": False}
-
-    def admit():
-        with cond:
-            while True:
-                if max_usd is None:
-                    flight["n"] += 1
-                    return True
-                if spent[0] >= max_usd:
-                    return False
-                if not flight["have_data"] and flight["n"] > 0:
-                    cond.wait()
-                    continue
-                projected = spent[0] + (flight["n"] + 1) * flight["max_cost"]
-                if projected <= max_usd:
-                    flight["n"] += 1
-                    return True
-                if flight["n"] == 0:
-                    return False
-                cond.wait()
-
-    def release(cost):
-        with cond:
-            flight["n"] -= 1
-            if cost is not None:
-                spent[0] += cost
-                flight["have_data"] = True
-                flight["max_cost"] = max(flight["max_cost"], cost)
-            cond.notify_all()
+    gate = _Allocator(max_usd, spent, workers, max_run_usd) if metered else _ReportedGate(max_usd, spent)
 
     def one(job):
         arm, cid, rep = job
         case = case_map[cid]
         rec = {"arm": arm, "case": cid, "rep": rep, "status": "ok", "passed": False, "error": None,
                "prompt": case.prompt, "skill_sha": shas[arm], "agent": None, "phases": None,
-               "started_at": None, "graders": [], "cost_usd": None, "duration_s": None,
+               "started_at": None, "graders": [], "cost_usd": None, "cost_usd_host": None, "budget_usd": None,
+               "duration_s": None,
                "skills_invoked": [], "skills": [], "tool_calls": [], "turns": [], "tokens": None,
                "triggered": False, "transcript": None, "exit_code": None, "denials": [], "denied_total": 0,
                "proxy_requests": None, "measures": {}, "events": []}
-        if not admit():
+        admitted, budget = gate.admit()
+        if not admitted:
             rec["status"] = "skipped"
             return rec
-        run_cost = None
+        rec["budget_usd"] = budget
+        run_cost, host_cost = None, 0.0
         wd = work_root / f"{arm}-{cid}-{rep}"
         transcript = out_dir / "transcripts" / f"{arm}-{cid}-{rep}.jsonl"
         job_start = time.time()
@@ -389,12 +429,14 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
                 raise RunnerError(f"prompt function {suite.prompt} returned no text for {arm}/{cid}")
             rec["prompt"] = prompt
             before = snapshot(wd)
-            settings = _settings(suite, overrides, transcript, env_live)
+            settings = replace(_settings(suite, overrides, transcript, env_live), budget_usd=budget)
             rec["agent"] = {**agent_info, "model": settings.model, "effort": settings.effort,
                             "setting_sources": settings.setting_sources, "extra_args": settings.extra_args}
             run_start = time.time()
             ev.add("run_started", run_start, adapter=agent_info["adapter"], model=settings.model)
+            host_cost = None
             res = adapter.run(prompt, wd, settings)
+            host_cost = res.cost_usd_host
             run_end = time.time()
             ph["run_s"] = round(run_end - run_start, 3)
             res.before, res.case, res.arm = before, case, info
@@ -409,7 +451,7 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
                        denied_total=max(int(getattr(res, "denied_total", 0) or 0), len(denials)),
                        proxy_requests=getattr(res, "proxy_requests", None))
             ev.add("run_finished", run_end, exit_code=res.exit_code, error=res.error, cost_usd=res.cost_usd)
-            rec.update(cost_usd=res.cost_usd, duration_s=res.duration_s, skills_invoked=list(res.skills_invoked),
+            rec.update(cost_usd=res.cost_usd, cost_usd_host=res.cost_usd_host, duration_s=res.duration_s, skills_invoked=list(res.skills_invoked),
                        skills=skills, tool_calls=calls, turns=_norm_turns(res), tokens=dict(res.usage) or None,
                        triggered=bool(info.skill) and _triggered(info.skill, [s["skill"] for s in skills]),
                        transcript=res.transcript_path, exit_code=res.exit_code)
@@ -426,7 +468,7 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
             rec["status"], rec["error"] = "error", f"{type(e).__name__}: {e}"
             ev.add("run_failed", error=rec["error"])
         finally:
-            release(run_cost)
+            gate.release(budget, run_cost, host_cost)
             ph["total_s"] = round(time.time() - job_start, 3)
             rec["phases"], rec["events"] = ph, ev.items
             if not keep:
@@ -454,7 +496,8 @@ def run_suite(suite, adapter, home, arms=None, cases=None, runs=1, workers=1, ma
             "started_at": started,
             "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "partial": in_progress or any(r["status"] == "skipped" for r in recs), "max_usd": max_usd,
-            "spent_usd": round(spent[0], 6), "runs_per_case": runs, "arms": arm_names, "cases": case_ids,
+            "max_run_usd": max_run_usd, "spent_usd": round(gate.spent, 6), "runs_per_case": runs,
+            "arms": arm_names, "cases": case_ids,
             "agent": agent_info, "arm_sources": arm_sources, "arm_vars": {a: infos[a].vars for a in arm_names},
             "baseline": baseline, "preflight": pre,
             "settings": asdict(_settings(suite, overrides, None, env_live)) | {"transcript_path": None, "user_plan": None},

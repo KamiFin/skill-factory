@@ -4,6 +4,7 @@ import collections
 import functools
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from . import certs, sandbox
 from .fsutil import write_private
+from .metering import Meter, load_prices
 from .policy import ENDPOINTS, MAX_BODY, check_head, check_request, forward_headers, request_meta
 
 TARGET = ("api.anthropic.com", 443)
@@ -144,15 +146,21 @@ def read_real_credentials():
 
 
 class Session:
-    def __init__(self, directory: Path, sid: str, shape: dict, models=(), connections=16):
+    def __init__(self, directory: Path, sid: str, shape: dict, models=(), connections=16, budget=None):
         self.id = sid
         self.models = frozenset(models or ())
         self.forwarded = 0
         self.pinned = None
+        self.budget = budget
+        self.spent = 0.0
+        self.flying = 0
+        self.closed = False
+        self.live = {}
         self.api_denied = 0
         self.buffered = 0
         self.slots = threading.BoundedSemaphore(connections)
         self.lock = threading.Lock()
+        self.room = threading.Condition(self.lock)
         self.path = str(directory / f"s-{sid}.sock")
         self.fake_token = f"sk-ant-oat01-SFFAKE-{secrets.token_hex(16)}"
         self.fake_refresh = f"sk-ant-ort01-SFFAKE-{secrets.token_hex(16)}"
@@ -174,12 +182,77 @@ class Session:
             self.denials.append({"epoch": time.time(), "reason": reason, "method": method, "path": path,
                                  "target": target})
 
+    def admit(self, model, max_requests, flight, wait, conn=None):
+        end = time.monotonic() + wait
+        with self.room:
+            while True:
+                if self.closed:
+                    return 503, "this run's proxy session is closed"
+                if self.pinned not in (None, model):
+                    return 403, f"model differs from the one this run first used under its alias ({self.pinned})"
+                if self.forwarded >= max_requests:
+                    return 429, f"request limit for this run reached ({max_requests})"
+                if self.budget is not None and not self.spent < self.budget:
+                    return 429, f"dollar budget for this run is spent ({self.budget:g} USD)"
+                if self.budget is None or self.flying < flight:
+                    break
+                left = end - time.monotonic()
+                if left <= 0:
+                    return 429, f"no request slot came free for this run within {wait:g} s ({flight} in flight)"
+                self.room.wait(left)
+            self.forwarded += 1
+            self.pinned = model
+            self.flying += 1
+            self.live[conn] = (None, None)
+            return None
+
+    def attach(self, conn, upstream, sock=None):
+        with self.lock:
+            self.live[conn] = (upstream, sock)
+
+    def settle(self, conn, charge, worst):
+        with self.room:
+            try:
+                cost = charge()
+            except Exception:
+                cost = worst
+            del self.live[conn]
+            self.spent += cost
+            self.flying -= 1
+            self.room.notify_all()
+            return cost
+
+    def close(self):
+        with self.room:
+            self.closed = True
+            self.room.notify_all()
+            while self.flying:
+                for conn, (upstream, sock) in self.live.items():
+                    _cut(conn)
+                    _cut(sock)
+                    _cut(getattr(upstream, "sock", None))
+                self.room.wait(0.05)
+            return self.spent
+
+
+def _cut(sock):
+    if sock is None:
+        return
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except (OSError, TypeError):
+        pass
+
 
 class PolicyProxy:
     def __init__(self, upstream=None, credentials=None, endpoints=ENDPOINTS, max_connections=128,
                  idle_timeout=120.0, upstream_timeout=300.0, max_requests=500, session_connections=16,
-                 request_timeout=60.0, max_denials=500, session_body=4 * MAX_BODY, linger=2.0):
+                 request_timeout=60.0, max_denials=500, session_body=4 * MAX_BODY, linger=2.0, prices=None,
+                 flight=2, flight_wait=None):
         self.max_requests = max_requests
+        self.prices = load_prices() if prices is None else prices
+        self.flight = flight
+        self.flight_wait = request_timeout if flight_wait is None else flight_wait
         self.linger = linger
         self.max_denials = max_denials
         self.session_body = session_body
@@ -212,9 +285,12 @@ class PolicyProxy:
         return http.client.HTTPSConnection(TARGET[0], TARGET[1], timeout=self.upstream_timeout,
                                            context=ssl.create_default_context())
 
-    def open_session(self, models=()) -> Session:
+    def open_session(self, models=(), budget=None) -> Session:
+        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float))
+                                   or not math.isfinite(budget) or budget < 0):
+            raise ValueError(f"a session budget must be a finite number of USD from 0 up, got {budget!r}")
         _, _, shape = self._credentials()
-        s = Session(self._dir, secrets.token_hex(6), shape, models, self.session_connections)
+        s = Session(self._dir, secrets.token_hex(6), shape, models, self.session_connections, budget)
         s.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.srv.bind(s.path)
         os.chmod(s.path, 0o600)
@@ -224,15 +300,17 @@ class PolicyProxy:
         threading.Thread(target=self._accept, args=(s,), daemon=True).start()
         return s
 
-    def close_session(self, s: Session):
+    def close_session(self, s: Session) -> float:
         if s.srv is not None:
             try:
                 s.srv.close()
             except OSError:
                 pass
             s.srv = None
+        spent = s.close()
         Path(s.path).unlink(missing_ok=True)
         shutil.rmtree(Path(s.cred_path).parent, ignore_errors=True)
+        return spent
 
     def stop(self):
         with self._lock:
@@ -515,52 +593,73 @@ class PolicyProxy:
             return refuse("real access token expired; refresh the login with a normal claude session", 401)
         meta = request_meta(body)
         model = meta["model"]
-        with s.lock:
-            pinned = s.pinned
-            other = pinned not in (None, model)
-            over = not other and s.forwarded >= self.max_requests
-            if not other and not over:
-                s.forwarded += 1
-                s.pinned = model
-        if other:
-            return refuse(f"model differs from the one this run first used under its alias ({pinned})")
-        if over:
-            return refuse(f"request limit for this run reached ({self.max_requests})", 429)
-        out_headers = dict(fwd)
+        out_headers = {k: v for k, v in fwd.items() if k != "accept-encoding"}
+        out_headers["Accept-Encoding"] = "identity"
         out_headers["Authorization"] = f"Bearer {token}"
         out_headers["Host"] = TARGET[0]
         out_headers["Content-Length"] = str(len(body))
         seen = {"method": method, "path": path, **meta, "header_names": sorted(fwd)}
-        up = self._upstream()
+        meter = Meter(self.prices, model, meta["max_tokens"], len(body), meta["media"])
+        left = [self.request_timeout]
+        listening = True
+
+        def relay(data):
+            nonlocal listening
+            if not listening:
+                return
+            try:
+                self._send(tls, data, left)
+            except Unread:
+                listening = False
+                deny(f"response not read within {self.request_timeout:g} s", method, path, "api.anthropic.com:443")
+            except OSError:
+                listening = False
+
+        refused = s.admit(model, self.max_requests, self.flight, self.flight_wait, tls)
+        if refused:
+            return refuse(refused[1], refused[0])
+        up = entry = None
+        sent = complete = failed = False
         try:
+            up = self._upstream()
+            s.attach(tls, up)
             up.request(method, path, body=body, headers=out_headers)
+            sent = True
+            s.attach(tls, up, getattr(up, "sock", None))
             resp = up.getresponse()
-        except (OSError, http.client.HTTPException):
-            s.requests.append({**seen, "status": 502, "epoch": time.time()})
-            self._reply(tls, 502, "upstream failure")
-            return
-        try:
-            s.requests.append({**seen, "status": resp.status, "epoch": time.time()})
+            meter.begin(resp.status, resp.getheaders())
+            entry = {**seen, "status": resp.status, "epoch": time.time()}
+            s.requests.append(entry)
             head = [f"HTTP/1.1 {resp.status} {resp.reason}"]
             head += [f"{k}: {v}" for k, v in resp.getheaders() if k.lower() not in HOP]
             bodyless = method == "HEAD" or resp.status in (204, 304) or resp.status < 200
             head += ["Content-Length: 0" if bodyless else "Transfer-Encoding: chunked", "Connection: close"]
-            left = [self.request_timeout]
-            self._send(tls, ("\r\n".join(head) + "\r\n\r\n").encode("latin-1"), left)
+            relay(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
             if not bodyless:
-                while True:
-                    chunk = resp.read1(65536)
-                    if not chunk:
-                        break
-                    self._send(tls, f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n", left)
-                self._send(tls, b"0\r\n\r\n", left)
-        except Unread:
-            deny(f"response not read within {self.request_timeout:g} s", method, path, "api.anthropic.com:443")
+                while chunk := resp.read1(65536):
+                    meter.feed(chunk)
+                    relay(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                relay(b"0\r\n\r\n")
+            complete = True
+        except (OSError, http.client.HTTPException):
+            failed = entry is None
         finally:
-            try:
-                up.close()
-            except OSError:
-                pass
+            def charge():
+                nonlocal entry
+                if entry is None:
+                    entry = {**seen, "status": 502, "epoch": time.time()}
+                    s.requests.append(entry)
+                entry["cost_usd"] = meter.end(complete) if sent else 0.0
+                return entry["cost_usd"]
+
+            s.settle(tls, charge, meter.worst)
+            if up is not None:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+        if failed:
+            self._reply(tls, 502, "upstream failure")
 
     @staticmethod
     def _reply(tls, status, reason):

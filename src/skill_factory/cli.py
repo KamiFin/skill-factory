@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import math
 import os
 import sys
 from pathlib import Path
 
+from . import metering
 from .adapters import ClaudeCodeAdapter
 from .draft import DraftError, draft_case
 from .html_report import load_labels, merge_labels, write_report
@@ -24,6 +27,15 @@ def _csv(v):
     return [x for x in v.split(",") if x] if v else None
 
 
+def _warn_stale_prices(adapter):
+    if not getattr(adapter, "sandboxed", False):
+        return
+    prices = metering.load_prices()
+    if metering.stale(prices, datetime.date.today()):
+        print(f"warning: the price table was last checked on {prices.checked.isoformat()}; host spend limits may be "
+              "off until src/skill_factory/prices.json is updated", file=sys.stderr)
+
+
 def main(argv=None, adapter=None) -> int:
     ap = argparse.ArgumentParser(prog="skillfactory")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -36,6 +48,9 @@ def main(argv=None, adapter=None) -> int:
     r.add_argument("--runs", type=int, default=1, help="runs per case per arm (k)")
     r.add_argument("--workers", type=int, default=1)
     r.add_argument("--max-usd", type=float, default=5.0, help="stop scheduling new runs at this spend")
+    r.add_argument("--max-run-usd", type=float, default=None,
+                   help="host-metered budget for each sandboxed run; defaults to the remaining budget divided by "
+                        "the workers")
     r.add_argument("--model")
     r.add_argument("--effort")
     r.add_argument("--timeout", type=int)
@@ -80,6 +95,12 @@ def main(argv=None, adapter=None) -> int:
     ar.add_argument("--timeout", type=int, default=120, help="seconds per attack")
     ar.add_argument("--json", action="store_true", help="print the result as one JSON object")
     args = ap.parse_args(argv)
+    for flag in ("max_usd", "max_run_usd"):
+        value = getattr(args, flag, None)
+        if value is not None and not (math.isfinite(value) and value > 0):
+            print(f"error: --{flag.replace('_', '-')} must be a finite number above zero, got {value}",
+                  file=sys.stderr)
+            return 1
 
     if args.cmd == "arena":
         from .arena import list_attacks, run_arena
@@ -151,6 +172,7 @@ def main(argv=None, adapter=None) -> int:
         except SandboxError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
+        _warn_stale_prices(adapter)
         try:
             judged = judge_run(
                 args.run_dir, adapter, model=args.model or cfg.get("model") or DEFAULT_MODEL,
@@ -203,10 +225,12 @@ def main(argv=None, adapter=None) -> int:
     except SandboxError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    _warn_stale_prices(adapter)
     try:
         results = run_suite(
             suite, adapter, args.home, arms=_csv(args.arms), cases=_csv(args.cases),
-            runs=args.runs, workers=args.workers, max_usd=args.max_usd, seed=args.seed, keep=args.keep,
+            runs=args.runs, workers=args.workers, max_usd=args.max_usd, max_run_usd=args.max_run_usd,
+            seed=args.seed, keep=args.keep,
             overrides=overrides, checkpoint=lambda r: write_outputs(suite, r),
             progress=lambda rec: print(f"  {rec['arm']:<8}{rec['case']:<16}#{rec['rep']} "
                                        f"{'PASS' if rec['passed'] else rec['status'].upper() if rec['status'] != 'ok' else 'FAIL'}",

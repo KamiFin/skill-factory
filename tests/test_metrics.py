@@ -66,6 +66,15 @@ def test_invalid_cases_excluded_from_arm_rates_but_listed():
     assert m["invalid_cases"] == ["b"]
 
 
+def test_host_cost_is_averaged_per_arm_beside_the_reported_cost():
+    runs = [dict(run("new", "a", 0, True), cost_usd_host=0.02), dict(run("new", "a", 1, True), cost_usd_host=0.04),
+            run("none", "a", 0, True)]
+    arms = compute_metrics(runs, {"a": []}, skill_arms={"new"}, baseline="none")["arms"]
+    assert arms["new"]["mean_cost_usd_host"] == pytest.approx(0.03) and arms["new"]["mean_cost_usd"] == 0.01
+    assert arms["new"]["cases"]["a"]["mean_cost_usd_host"] == pytest.approx(0.03)
+    assert arms["none"]["mean_cost_usd_host"] is None
+
+
 def test_skipped_runs_are_ignored():
     runs = [run("new", "a", 0, True), run("new", "a", 1, False, status="skipped", cost=None)]
     m = compute_metrics(runs, {"a": []}, skill_arms={"new"}, baseline=None)

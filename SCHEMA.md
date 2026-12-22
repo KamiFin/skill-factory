@@ -1,4 +1,4 @@
-# results.json schema (schema_version 4)
+# results.json schema (schema_version 5)
 
 Plain JSON, written to `<home>/results/<run-id>/results.json`. Checked by `skill_factory.results_schema.validate_results(results) -> list[str]` (empty list means valid). All times are UTC ISO 8601 with milliseconds; `t` fields are seconds since the start of that run's job (fixture build) unless noted.
 
@@ -6,21 +6,22 @@ Plain JSON, written to `<home>/results/<run-id>/results.json`. Checked by `skill
 
 | key | type | meaning |
 |---|---|---|
-| schema_version | int | 4 |
+| schema_version | int | 5. Version 5 added max_run_usd, the run keys cost_usd_host and budget_usd, and the mean_cost_usd_host metric |
 | run_id, suite, skill | str | ids and the target skill name |
 | started_at, finished_at | iso | whole invocation |
 | partial | bool | true if the cost cap stopped scheduling (some runs have status `skipped`) |
-| max_usd, spent_usd | float | cap and actual spend, preflight included |
+| max_usd, spent_usd | float | cap and actual spend, preflight included. For a sandboxed adapter with a cap, spent_usd is the host's metered number (a run with no host number counts its whole allocation); otherwise it is the sum of the costs the agent reported |
+| max_run_usd | float or null | the `--max-run-usd` per-run allocation cap; null means each sandboxed run gets the remaining budget divided by the workers |
 | runs_per_case | int | k |
 | arms, cases | list[str] | selected, in declared order |
 | agent | object | adapter, agent, agent_version, sandbox (bool or null) |
 | arm_sources | object | per arm: null when the arm installs no skill, or {kind: git, file or dir, sha, ref, path} |
 | arm_vars | object | per arm: the arm's `vars` from the suite file ({} when it has none) |
 | baseline | str or null | the arm the others are compared with: the suite's `baseline`, else the first arm without a skill |
-| preflight | object or null | {status: ok, leak or inconclusive; problems; cost_usd; error; transcript; denied_total; sandbox; canary}. `canary` is the deterministic, zero-model gate result (ok, problems, probes status per probe, probe_reasons true per probe when the proxy refused it by the rule that probe tests, network (the last entry, socket_filter, says whether vsock and packet sockets are refused inside), fs, hash_differs, real_token_in_evidence, upstream_requests, denials) or null for adapters without one. Null when no preflight ran (stub adapters). A status other than ok aborts the suite before any run, so a results.json only exists with ok or null |
+| preflight | object or null | {status: ok, leak or inconclusive; problems; cost_usd; cost_usd_host (the host metered number, when sandboxed); error; transcript; denied_total; sandbox; canary}. `canary` is the deterministic, zero-model gate result (ok, problems, probes status per probe, probe_reasons true per probe when the proxy refused it by the rule that probe tests, network (the last entry, socket_filter, says whether vsock and packet sockets are refused inside), fs, hash_differs, real_token_in_evidence, upstream_requests, denials) or null for adapters without one. Null when no preflight ran (stub adapters). A status other than ok aborts the suite before any run, so a results.json only exists with ok or null |
 | settings | object | default RunSettings used (model, effort, tools, setting_sources, timeout, extra_args) |
 | negative_control | object | per case: {invalid: bool, graders: [...]}. invalid means the case passed on the untouched fixture |
-| metrics | object | arms (per arm and per case: runs, passed, pass_rate, pass_at_k, pass_hat_k, trigger_rate, mean_cost_usd, mean_duration_s, errors, by_tag, measures, cases), comparison (each compared arm vs baseline), invalid_cases. `measures` is {name: {mean, n}} over the runs that finished without an error and reported a number |
+| metrics | object | arms (per arm and per case: runs, passed, pass_rate, pass_at_k, pass_hat_k, trigger_rate, mean_cost_usd, mean_cost_usd_host, mean_duration_s, errors, by_tag, measures, cases), comparison (each compared arm vs baseline), invalid_cases. `measures` is {name: {mean, n}} over the runs that finished without an error and reported a number |
 | runs | list | one record per scheduled run, see below |
 | out_dir | str | where transcripts and this file live |
 
@@ -37,7 +38,9 @@ Plain JSON, written to `<home>/results/<run-id>/results.json`. Checked by `skill
 | agent | object | adapter, agent, agent_version, sandbox, model, effort, setting_sources, extra_args |
 | started_at | iso | job start |
 | phases | object | fixture_build_s, skill_install_s, run_s, grade_s, total_s (seconds) |
-| cost_usd, duration_s, exit_code | number | totals reported by the adapter |
+| cost_usd, duration_s, exit_code | number | totals reported by the adapter. `cost_usd` is the agent's own number |
+| cost_usd_host | float or null | what the policy proxy metered for this run on the host, including any request cut off when the run ended (charged its worst case); null without the sandbox or for a skipped run |
+| budget_usd | float or null | the dollar allocation the proxy enforced for this run, taken out of max_usd when the run was admitted; null without the sandbox, without a cap, or for a skipped run |
 | tokens | object or null | input, output, cache_read, cache_write, summed over turns |
 | turns | list | per model turn, see below |
 | tool_calls | list | ordered: index, id, name, ok (true, false, or null if no result was seen), t, turn, input_summary (first 200 chars) |

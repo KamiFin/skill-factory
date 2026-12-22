@@ -1,6 +1,8 @@
+import threading
+
 import pytest
 
-from skill_factory.adapters import StubAdapter
+from skill_factory.adapters import RunResult, StubAdapter
 from skill_factory.runner import RunnerError, arm_sha, install_arm, run_suite
 from skill_factory.schema import Arm, parse_suite
 
@@ -340,3 +342,124 @@ def test_settings_passed_to_adapter(base, suite_dir, tmp_path):
               overrides={"model": "other-model", "extra_args": ["--strict-mcp-config"]})
     assert got[0].model == "other-model" and got[0].effort == "high" and got[0].timeout == 60
     assert got[0].extra_args == ["--strict-mcp-config"]
+
+
+class Metered:
+    agent, real, sandboxed = "metered", False, True
+
+    def __init__(self, max_usd, host, together=1):
+        self.max_usd, self.host = max_usd, host
+        self.lock = threading.Lock()
+        self.budgets, self.live, self.spent = [], [], 0.0
+        self.together = threading.Barrier(together) if together > 1 else None
+
+    def describe(self):
+        return {"adapter": "Metered", "agent": self.agent, "agent_version": None, "sandbox": True}
+
+    def run(self, prompt, workdir, settings):
+        budget = settings.budget_usd
+        with self.lock:
+            self.budgets.append(budget)
+            self.live.append(budget)
+            n = len(self.budgets)
+            assert self.spent + sum(self.live) <= self.max_usd
+        if self.together is not None and n <= self.together.parties:
+            self.together.wait(5)
+        (workdir / "out.txt").write_text("x")
+        host = None
+        try:
+            host = self.host(n, budget)
+            return RunResult(cost_usd=0.001, cost_usd_host=host)
+        finally:
+            with self.lock:
+                self.live.remove(budget)
+                self.spent += budget if host is None else host
+
+
+def metered_run(base, suite_dir, tmp_path, adapter, **kw):
+    return run_suite(make_suite(base, suite_dir), adapter, tmp_path / "home", run_id="r1", **kw)
+
+
+def test_with_one_worker_each_sandboxed_run_gets_the_whole_remaining_budget(base, suite_dir, tmp_path):
+    a = Metered(1.0, lambda n, b: 0.25)
+    res = metered_run(base, suite_dir, tmp_path, a, runs=2, workers=1, max_usd=1.0)
+    assert a.budgets == [1.0, 0.75, 0.5, 0.25]
+    assert sorted(r["budget_usd"] for r in res["runs"]) == sorted(a.budgets)
+    assert all(r["status"] == "ok" and r["cost_usd_host"] == 0.25 and r["cost_usd"] == 0.001 for r in res["runs"])
+    assert res["spent_usd"] == 1.0 and res["partial"] is False and res["max_run_usd"] is None
+
+
+def test_with_three_workers_each_run_gets_a_third_and_nothing_starts_once_the_budget_is_gone(base, suite_dir,
+                                                                                              tmp_path):
+    a = Metered(3.0, lambda n, b: b, together=3)
+    res = metered_run(base, suite_dir, tmp_path, a, runs=3, workers=3, max_usd=3.0)
+    assert a.budgets == [1.0, 1.0, 1.0]
+    statuses = [r["status"] for r in res["runs"]]
+    assert statuses.count("ok") == 3 and statuses.count("skipped") == 3
+    assert all(r["budget_usd"] is None and r["cost_usd_host"] is None for r in res["runs"] if r["status"] == "skipped")
+    assert res["spent_usd"] == 3.0 and res["partial"] is True
+
+
+def test_max_run_usd_caps_each_allocation(base, suite_dir, tmp_path):
+    a = Metered(1.0, lambda n, b: b)
+    res = metered_run(base, suite_dir, tmp_path, a, runs=2, workers=1, max_usd=1.0, max_run_usd=0.25)
+    assert a.budgets == [0.25] * 4 and res["max_run_usd"] == 0.25 and res["spent_usd"] == 1.0
+    assert all(r["status"] == "ok" for r in res["runs"])
+
+
+def test_a_run_that_spends_its_whole_allocation_leaves_nothing_for_the_next(base, suite_dir, tmp_path):
+    a = Metered(1.0, lambda n, b: b)
+    res = metered_run(base, suite_dir, tmp_path, a, workers=1, max_usd=1.0)
+    assert a.budgets == [1.0]
+    assert sorted(r["status"] for r in res["runs"]) == ["ok", "skipped"] and res["partial"] is True
+
+
+def no_host_cost(n, budget):
+    if n == 1:
+        return None
+    return 0.0
+
+
+def adapter_raises(n, budget):
+    if n == 1:
+        raise RuntimeError("adapter fell over")
+    return 0.0
+
+
+@pytest.mark.parametrize("host,status", [(no_host_cost, "ok"), (adapter_raises, "error")])
+def test_a_run_without_a_host_cost_is_charged_its_whole_allocation(base, suite_dir, tmp_path, host, status):
+    a = Metered(1.0, host)
+    res = metered_run(base, suite_dir, tmp_path, a, runs=2, workers=1, max_usd=1.0, max_run_usd=0.25)
+    assert a.budgets == [0.25] * 4 and res["spent_usd"] == 0.25
+    assert [r["status"] for r in res["runs"]].count(status) == (1 if status == "error" else 4)
+
+
+def test_an_unsandboxed_adapter_keeps_the_reported_cost_cap_and_gets_no_budget(base, suite_dir, tmp_path):
+    seen = []
+
+    def handler(prompt, workdir, settings):
+        seen.append(settings.budget_usd)
+        (workdir / "out.txt").write_text("x")
+        return {"cost_usd": 0.4, "cost_usd_host": 9.0}
+
+    base["cases"][0]["id"] = "c1"
+    res = run_suite(make_suite(base, suite_dir), StubAdapter(handler), tmp_path / "home", runs=3, max_usd=1.0,
+                    max_run_usd=0.25, workers=1, run_id="r1")
+    assert [r["status"] for r in res["runs"]].count("ok") == 2 and res["spent_usd"] == pytest.approx(0.8)
+    assert seen == [None, None] and all(r["budget_usd"] is None for r in res["runs"])
+
+
+def test_the_preflight_of_a_sandboxed_adapter_gets_the_whole_budget_and_its_host_cost_is_spent(base, suite_dir,
+                                                                                                 tmp_path, monkeypatch):
+    from skill_factory import runner
+    pre_budgets = []
+
+    def fake_preflight(adapter, settings, *a, **k):
+        pre_budgets.append(settings.budget_usd)
+        return {"status": "ok", "problems": [], "cost_usd": 0.01, "cost_usd_host": 0.5, "error": None,
+                "transcript": None, "denied_total": 0, "canary": None, "sandbox": True}
+
+    monkeypatch.setattr(runner, "run_preflight", fake_preflight)
+    a = Metered(2.0, lambda n, b: 0.0)
+    res = metered_run(base, suite_dir, tmp_path, a, workers=1, max_usd=2.0, preflight=True)
+    assert pre_budgets == [2.0] and a.budgets == [1.5, 1.5] and res["spent_usd"] == 0.5

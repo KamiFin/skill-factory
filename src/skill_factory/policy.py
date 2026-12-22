@@ -42,6 +42,7 @@ BLOCK_KEYS = {
     "image": {"type", "source", "cache_control"},
     "document": {"type", "source", "title", "context", "citations", "cache_control"},
 }
+BYTE_BOUND_BLOCKS = ("text", "tool_use", "tool_result", "thinking")
 SOURCE_TYPES = {"base64", "text"}
 SOURCE_KEYS = {"type", "media_type", "data"}
 TOOL_KEYS = {"name", "description", "input_schema", "cache_control", "defer_loading", "strict", "input_examples"}
@@ -325,14 +326,35 @@ def check_request(method: str, path: str, headers: dict, body: bytes, endpoints=
     return True, ""
 
 
+def _carries_media(data):
+    msgs = data.get("messages")
+    if not isinstance(msgs, list):
+        return True
+    stack = [data.get("system")] + [m.get("content") if isinstance(m, dict) else None for m in msgs]
+    while stack:
+        content = stack.pop()
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") not in BYTE_BOUND_BLOCKS:
+                return True
+            if b.get("type") == "tool_result":
+                stack.append(b.get("content"))
+    return False
+
+
 def request_meta(body: bytes) -> dict:
+    unknown = {"model": None, "max_tokens": None, "stream": False, "media": True}
     try:
         data = json.loads(body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return {"model": None, "max_tokens": None, "stream": False}
+    except (ValueError, RecursionError):
+        return unknown
     if not isinstance(data, dict):
-        return {"model": None, "max_tokens": None, "stream": False}
-    return {"model": data.get("model"), "max_tokens": data.get("max_tokens"), "stream": bool(data.get("stream"))}
+        return unknown
+    return {"model": data.get("model"), "max_tokens": data.get("max_tokens"), "stream": bool(data.get("stream")),
+            "media": _carries_media(data)}
 
 
 def forward_headers(pairs):

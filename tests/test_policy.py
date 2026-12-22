@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from skill_factory.policy import (ALLOWED_BETAS, ALLOWED_TOP_KEYS, MAX_BODY, check_request, forward_headers)
+from skill_factory.policy import (ALLOWED_BETAS, ALLOWED_TOP_KEYS, MAX_BODY, check_request, forward_headers,
+                                  request_meta)
 
 OK_BODY = {"model": "claude-haiku-5-5", "max_tokens": 10, "stream": True,
            "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
@@ -98,6 +99,42 @@ def test_base64_and_text_sources_are_allowed_including_nested():
     tr = {"type": "tool_result", "tool_use_id": "t1", "content": [img, doc, {"type": "text", "text": "x"}]}
     assert check(with_msgs(user(img, doc), user(tr)))[0]
 
+
+
+B64_IMG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+TEXT_DOC = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "hello"}}
+
+
+def meta_of(body):
+    return request_meta(json.dumps(body).encode())
+
+
+def test_a_body_with_only_text_is_metered_without_media():
+    assert meta_of(OK_BODY)["media"] is False
+    tr = {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "x"}]}
+    assert meta_of(with_msgs(user(tr), {"role": "assistant", "content": "plain"}))["media"] is False
+
+
+def test_an_image_or_document_at_any_depth_marks_the_body_as_carrying_media():
+    inner = {"type": "tool_result", "tool_use_id": "t2", "content": [TEXT_DOC]}
+    outer = {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "x"}, inner]}
+    for msgs in ([user(B64_IMG)], [user(TEXT_DOC)], [user(outer)], [{"role": "assistant", "content": [B64_IMG]}]):
+        assert meta_of(with_msgs(*msgs))["media"] is True, msgs
+    assert meta_of(dict(OK_BODY, system=[B64_IMG]))["media"] is True
+
+
+@pytest.mark.parametrize("block", [{"type": "redacted_thinking", "data": "AAAA"},
+                                   {"type": "tool_reference", "tool_name": "t"}, {"type": ["text"]}, {}])
+def test_a_block_whose_tokens_its_bytes_do_not_bound_marks_the_body_as_carrying_media(block):
+    assert meta_of(with_msgs({"role": "assistant", "content": [block]}))["media"] is True
+    thought = {"type": "thinking", "thinking": "", "signature": "AAAA"}
+    assert meta_of(with_msgs({"role": "assistant", "content": [thought]}))["media"] is False
+
+
+@pytest.mark.parametrize("raw", [b"not json", b"[1, 2]", b"\xff\xfe", b"[" * 5000 + b"]" * 5000,
+                                 json.dumps({"model": "m", "messages": "hi"}).encode()])
+def test_a_body_that_cannot_be_read_is_metered_as_carrying_media(raw):
+    assert request_meta(raw)["media"] is True
 
 @pytest.mark.parametrize("btype", ["server_tool_use", "web_search_tool_result", "web_fetch_tool_result", "mcp_tool_use",
                                    "mcp_tool_result", "code_execution_tool_result", "container_upload",

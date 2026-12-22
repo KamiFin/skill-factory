@@ -51,12 +51,15 @@ def summary_text(results) -> str:
     if results.get("preflight"):
         lines.append(f"preflight {results['preflight']['status']} (sandbox {results['preflight']['sandbox']})")
     lines.append("")
-    lines.append(f"{'arm':<10}{'pass':>9}{'rate':>6}{'pass@k':>8}{'pass^k':>8}{'trigger':>9}{'cost$':>8}{'secs':>6}{'err':>5}")
+    lines.append(f"{'arm':<10}{'pass':>9}{'rate':>6}{'pass@k':>8}{'pass^k':>8}{'trigger':>9}{'cost$':>8}"
+                 f"{'host$':>8}{'secs':>6}{'err':>5}")
     for arm, a in m["arms"].items():
         cost = "-" if a["mean_cost_usd"] is None else f"{a['mean_cost_usd']:.4f}"
+        host = "-" if a.get("mean_cost_usd_host") is None else f"{a['mean_cost_usd_host']:.4f}"
         secs = "-" if a["mean_duration_s"] is None else f"{a['mean_duration_s']:.0f}"
         lines.append(f"{arm:<10}{a['passed']:>5}/{a['runs']:<3}{_pct(a['pass_rate']):>6}{_pct(a['pass_at_k']):>8}"
-                     f"{_pct(a['pass_hat_k']):>8}{_pct(a['trigger_rate']):>9}{cost:>8}{secs:>6}{a['errors']:>5}")
+                     f"{_pct(a['pass_hat_k']):>8}{_pct(a['trigger_rate']):>9}{cost:>8}{host:>8}{secs:>6}"
+                     f"{a['errors']:>5}")
     names = list(dict.fromkeys(k for a in m["arms"].values() for k in a.get("measures", {})))
     if names:
         lines.append("")
